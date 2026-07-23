@@ -4,18 +4,20 @@ using System.Threading.Tasks;
 using Lithnet.Ecma2Framework;
 using Microsoft.Extensions.Logging;
 using Microsoft.MetadirectoryServices;
-using Okta.Sdk;
+using Newtonsoft.Json.Linq;
+using Okta.Sdk.Api;
+using Okta.Sdk.Model;
 
 namespace Lithnet.Okta.ManagementAgent
 {
     internal class SchemaProvider : ISchemaProvider
     {
-        private readonly IOktaClient client;
+        private readonly ISchemaApi schemaApi;
         private readonly ILogger<SchemaProvider> logger;
 
         public SchemaProvider(OktaClientProvider clientProvider, ILogger<SchemaProvider> logger)
         {
-            this.client = clientProvider.GetClient();
+            this.schemaApi = clientProvider.GetSchemaApi();
             this.logger = logger;
         }
 
@@ -103,7 +105,7 @@ namespace Lithnet.Okta.ManagementAgent
             mmsAttribute = SchemaAttribute.CreateSingleValuedAttribute("suspended", AttributeType.Boolean, AttributeOperation.ImportExport);
             mmsType.Attributes.Add(mmsAttribute);
 
-            await foreach (SchemaAttribute a in this.GetSchemaJsonAsync(this.client))
+            await foreach (SchemaAttribute a in this.GetSchemaJsonAsync())
             {
                 mmsType.Attributes.Add(a);
             }
@@ -111,15 +113,22 @@ namespace Lithnet.Okta.ManagementAgent
             return mmsType;
         }
 
-        public async IAsyncEnumerable<SchemaAttribute> GetSchemaJsonAsync(IOktaClient client)
+        internal async IAsyncEnumerable<SchemaAttribute> GetSchemaJsonAsync()
         {
-            Resource result = await client.GetAsync<Resource>(
-                new HttpRequest
-                {
-                    Uri = "/api/v1/meta/schemas/user/default",
-                });
+            UserSchema result = await this.schemaApi.GetUserSchemaAsync("default");
 
-            IDictionary<string, object> definitions = result["definitions"] as IDictionary<string, object>;
+            if (result == null)
+            {
+                throw new InvalidOperationException("Okta returned no default user schema.");
+            }
+
+            JObject schema = JObject.Parse(result.ToJson());
+            JObject definitions = schema["definitions"] as JObject;
+
+            if (definitions == null)
+            {
+                throw new InvalidOperationException("The default Okta user schema response did not contain a definitions object.");
+            }
 
             foreach (SchemaAttribute schemaAttribute in this.GetAttributesFromDefinition(definitions, "base"))
             {
@@ -132,71 +141,78 @@ namespace Lithnet.Okta.ManagementAgent
             }
         }
 
-        private IEnumerable<SchemaAttribute> GetAttributesFromDefinition(IDictionary<string, object> definitions, string definitionName)
+        private IEnumerable<SchemaAttribute> GetAttributesFromDefinition(JObject definitions, string definitionName)
         {
-            if (!definitions.ContainsKey(definitionName))
+            if (!definitions.TryGetValue(definitionName, StringComparison.Ordinal, out JToken definitionToken))
             {
                 this.logger.LogError($"The definition for type {definitionName} was not found in the response");
                 yield break;
             }
 
-            if (definitions[definitionName] is not IDictionary<string, object> definitionObject)
+            JObject definitionObject = definitionToken as JObject;
+
+            if (definitionObject == null)
             {
                 this.logger.LogInformation($"The definition for type {definitionName} was null");
                 yield break;
             }
 
-            if (!definitionObject.ContainsKey("properties"))
+            if (!definitionObject.TryGetValue("properties", StringComparison.Ordinal, out JToken propertiesToken))
             {
                 this.logger.LogError($"The definition for type {definitionName} was did not contain any properties");
                 yield break;
             }
 
-            if (definitionObject["properties"] is not IDictionary<string, object> properties)
+            JObject properties = propertiesToken as JObject;
+
+            if (properties == null)
             {
                 this.logger.LogInformation($"The properties definition for {definitionName} were missing");
                 yield break;
             }
 
-            foreach (KeyValuePair<string, object> property in properties)
+            foreach (JProperty property in properties.Properties())
             {
-                string name = property.Key;
+                JObject values = property.Value as JObject;
 
-                if (property.Value is not IDictionary<string, object> values)
+                if (values == null)
                 {
-                    this.logger.LogWarning($"Missing value set for property {name}");
+                    this.logger.LogWarning($"Missing value set for property {property.Name}");
                     continue;
                 }
 
-                AttributeOperation operation = SchemaProvider.GetAttributeOperationFromMutability(values["mutability"].ToString());
-
-                bool ismultivalued = SchemaProvider.IsMultivalued(values);
-                AttributeType type = SchemaProvider.GetTypeForAttribute(values, ismultivalued);
-
-                if (name == "managerId")
-                {
-                    type = AttributeType.Reference;
-                }
-
-                this.logger.LogInformation($"Got attribute {name} of type {type} and is mv {ismultivalued}");
-
-                if (ismultivalued)
-                {
-                    yield return SchemaAttribute.CreateMultiValuedAttribute(name, type, operation);
-                }
-                else
-                {
-                    yield return SchemaAttribute.CreateSingleValuedAttribute(name, type, operation);
-                }
+                SchemaAttribute attribute = SchemaProvider.CreateSchemaAttribute(property.Name, values);
+                this.logger.LogInformation($"Got attribute {property.Name} of type {attribute.DataType} and is mv {attribute.IsMultiValued}");
+                yield return attribute;
             }
         }
 
-        private static bool IsMultivalued(IDictionary<string, object> values)
+        internal static SchemaAttribute CreateSchemaAttribute(string name, JObject values)
         {
-            return string.Equals(values["type"].ToString(), "array", StringComparison.InvariantCultureIgnoreCase);
+            string mutability = GetRequiredString(values, "mutability", name);
+            AttributeOperation operation = SchemaProvider.GetAttributeOperationFromMutability(mutability);
+            bool isMultivalued = SchemaProvider.IsMultivalued(values);
+            AttributeType type = SchemaProvider.GetTypeForAttribute(values, isMultivalued);
+
+            if (name == "managerId")
+            {
+                type = AttributeType.Reference;
+            }
+
+            if (isMultivalued)
+            {
+                return SchemaAttribute.CreateMultiValuedAttribute(name, type, operation);
+            }
+
+            return SchemaAttribute.CreateSingleValuedAttribute(name, type, operation);
         }
 
-        private static AttributeType GetTypeForAttribute(IDictionary<string, object> values, bool isMultivalued)
+        internal static bool IsMultivalued(JObject values)
+        {
+            return string.Equals(GetRequiredString(values, "type", "schema attribute"), "array", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static AttributeType GetTypeForAttribute(JObject values, bool isMultivalued)
         {
             if (isMultivalued)
             {
@@ -208,19 +224,33 @@ namespace Lithnet.Okta.ManagementAgent
             }
         }
 
-        private static AttributeType GetTypeForSingleValuedAttribute(IDictionary<string, object> values)
+        private static AttributeType GetTypeForSingleValuedAttribute(JObject values)
         {
-            return GetAttributeType(values["type"].ToString().ToLowerInvariant());
+            return GetAttributeType(GetRequiredString(values, "type", "schema attribute").ToLowerInvariant());
         }
 
-        private static AttributeType GetTypeForMultivaluedAttribute(IDictionary<string, object> values)
+        private static AttributeType GetTypeForMultivaluedAttribute(JObject values)
         {
-            if (values["items"] is not IDictionary<string, object> items)
+            JObject items = values["items"] as JObject;
+
+            if (items == null)
             {
-                throw new ArgumentException("Unknown multivalued data type");
+                throw new InvalidOperationException("The multivalued schema attribute did not contain an items object.");
             }
 
-            return GetAttributeType(items["type"].ToString().ToLowerInvariant());
+            return GetAttributeType(GetRequiredString(items, "type", "multivalued schema attribute").ToLowerInvariant());
+        }
+
+        private static string GetRequiredString(JObject value, string propertyName, string context)
+        {
+            JToken token = value[propertyName];
+
+            if (token == null || token.Type == JTokenType.Null || string.IsNullOrWhiteSpace(token.ToString()))
+            {
+                throw new InvalidOperationException($"The {context} did not contain a non-empty '{propertyName}' value.");
+            }
+
+            return token.ToString();
         }
 
         private static AttributeType GetAttributeType(string typeName)
@@ -233,25 +263,33 @@ namespace Lithnet.Okta.ManagementAgent
                 case "integer":
                     return AttributeType.Integer;
 
+                case "number":
                 case "string":
-                default:
                     return AttributeType.String;
+
+                default:
+                    throw new InvalidOperationException($"Okta returned the unsupported schema attribute type '{typeName}'.");
             }
         }
 
-        private static AttributeOperation GetAttributeOperationFromMutability(string value)
+        internal static AttributeOperation GetAttributeOperationFromMutability(string value)
         {
             switch (value.ToUpperInvariant())
             {
                 case "READ_WRITE":
                     return AttributeOperation.ImportExport;
 
+                case "WRITE_ONLY":
                 case "WRITE":
                     return AttributeOperation.ExportOnly;
 
+                case "IMMUTABLE":
+                case "READ_ONLY":
                 case "READ":
-                default:
                     return AttributeOperation.ImportOnly;
+
+                default:
+                    throw new InvalidOperationException($"Okta returned the unsupported schema attribute mutability '{value}'.");
             }
         }
     }

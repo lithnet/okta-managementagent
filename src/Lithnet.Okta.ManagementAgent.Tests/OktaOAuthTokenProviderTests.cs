@@ -1,12 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.IdentityModel.Tokens.Jwt;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.IdentityModel.Tokens;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Okta.Sdk.Api;
+using Okta.Sdk.Client;
+using RestSharp;
 
 namespace Lithnet.Okta.ManagementAgent.Tests
 {
@@ -16,126 +22,304 @@ namespace Lithnet.Okta.ManagementAgent.Tests
         private static readonly Uri TokenEndpoint = new Uri("https://example.okta.com/oauth2/v1/token");
 
         [TestMethod]
-        public async Task PostsStandardsCompliantClientCredentialsRequest()
+        public async Task AddsFreshDpopProofsToApiRequestsUsingOperationScopedKey()
         {
-            StubHttpMessageHandler handler = CreateSuccessHandler("access-token");
-            CountingClientAssertionProvider assertionProvider = new CountingClientAssertionProvider();
-            OktaOAuthTokenProvider provider = CreateProvider(handler, assertionProvider);
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient(requestNumber => CreateTokenResponse("access-token", "DPoP"));
 
-            string token = await provider.GetAccessTokenAsync();
-            Dictionary<string, string> form = ParseForm(handler.LastRequestBody);
-
-            Assert.AreEqual("access-token", token);
-            Assert.AreEqual(TokenEndpoint, handler.LastRequestUri);
-            Assert.AreEqual("client_credentials", form["grant_type"]);
-            Assert.AreEqual("okta.users.manage okta.groups.manage okta.schemas.read", form["scope"]);
-            Assert.AreEqual("client-id", form["client_id"]);
-            Assert.AreEqual("urn:ietf:params:oauth:client-assertion-type:jwt-bearer", form["client_assertion_type"]);
-            Assert.AreEqual("signed-assertion", form["client_assertion"]);
-            Assert.AreEqual(TokenEndpoint, assertionProvider.LastTokenEndpoint);
-            Assert.AreEqual("client-id", assertionProvider.LastClientId);
-        }
-
-        [TestMethod]
-        public async Task CachesTokenAcrossConcurrentRequests()
-        {
-            StubHttpMessageHandler handler = CreateSuccessHandler("access-token");
-            CountingClientAssertionProvider assertionProvider = new CountingClientAssertionProvider();
-            OktaOAuthTokenProvider provider = CreateProvider(handler, assertionProvider);
-            Task<string>[] requests = Enumerable.Range(0, 20).Select(index => provider.GetAccessTokenAsync()).ToArray();
-
-            string[] tokens = await Task.WhenAll(requests);
-
-            Assert.IsTrue(tokens.All(token => token == "access-token"));
-            Assert.AreEqual(1, handler.RequestCount);
-            Assert.AreEqual(1, assertionProvider.InvocationCount);
-        }
-
-        [TestMethod]
-        public async Task ForceRenewRequestsNewTokenAndAssertion()
-        {
-            StubHttpMessageHandler handler = new StubHttpMessageHandler(requestNumber => CreateJsonResponse(HttpStatusCode.OK, $"{{\"access_token\":\"access-token-{requestNumber}\",\"token_type\":\"Bearer\",\"expires_in\":3600}}"));
-            CountingClientAssertionProvider assertionProvider = new CountingClientAssertionProvider();
-            OktaOAuthTokenProvider provider = CreateProvider(handler, assertionProvider);
-
-            string first = await provider.GetAccessTokenAsync();
-            string second = await provider.GetAccessTokenAsync(true);
-
-            Assert.AreEqual("access-token-1", first);
-            Assert.AreEqual("access-token-2", second);
-            Assert.AreEqual(2, handler.RequestCount);
-            Assert.AreEqual(2, assertionProvider.InvocationCount);
-        }
-
-        [TestMethod]
-        public async Task RejectsDpopTokenWithActionableMessage()
-        {
-            StubHttpMessageHandler handler = new StubHttpMessageHandler(requestNumber => CreateJsonResponse(HttpStatusCode.OK, "{\"access_token\":\"access-token\",\"token_type\":\"DPoP\",\"expires_in\":3600}"));
-            OktaOAuthTokenProvider provider = CreateProvider(handler, new CountingClientAssertionProvider());
-
-            InvalidOperationException exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenAsync());
-
-            StringAssert.Contains(exception.Message, "Okta SDK v5 cannot use");
-            StringAssert.Contains(exception.Message, "Disable DPoP");
-        }
-
-        [TestMethod]
-        public async Task DoesNotIncludeRawErrorResponseInException()
-        {
-            StubHttpMessageHandler handler = new StubHttpMessageHandler(requestNumber => new HttpResponseMessage(HttpStatusCode.BadGateway)
+            using (OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient))
             {
-                Content = new StringContent("unexpected-secret-marker", Encoding.UTF8, "text/plain"),
+                RequestOptions request = new RequestOptions();
+                await provider.AddOrUpdateAuthorizationHeader(request, "/api/v1/users?limit=1", "GET");
+                string firstProof = request.HeaderParameters["DPoP"].Single();
+                JwtSecurityToken firstJwt = ReadToken(firstProof);
+                JsonElement firstJwk = ReadJwtPart(firstProof, 0).GetProperty("jwk");
+
+                await provider.AddOrUpdateAuthorizationHeader(request, "/api/v1/users?limit=2", "GET");
+                string secondProof = request.HeaderParameters["DPoP"].Single();
+                JwtSecurityToken secondJwt = ReadToken(secondProof);
+                JsonElement secondJwk = ReadJwtPart(secondProof, 0).GetProperty("jwk");
+
+                Assert.AreEqual("DPoP access-token", request.HeaderParameters["Authorization"].Single());
+                Assert.AreEqual("isDPoP:true", request.HeaderParameters["x-okta-user-agent-extended"].Single());
+                Assert.AreEqual("GET", firstJwt.Payload["htm"].ToString());
+                Assert.AreEqual("https://example.okta.com/api/v1/users", firstJwt.Payload["htu"].ToString());
+                Assert.IsFalse(string.IsNullOrWhiteSpace(firstJwt.Payload["ath"].ToString()));
+                Assert.AreNotEqual(firstJwt.Payload["jti"].ToString(), secondJwt.Payload["jti"].ToString());
+                Assert.AreEqual(firstJwk.GetProperty("n").GetString(), secondJwk.GetProperty("n").GetString());
+                Assert.AreEqual(1, asynchronousClient.PostRequestCount);
+            }
+        }
+
+        [TestMethod]
+        public async Task InvalidTokenResponsesFailLoudlyAndDoNotPoisonSubsequentRequests()
+        {
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient(requestNumber =>
+            {
+                if (requestNumber == 1)
+                {
+                    return null;
+                }
+
+                if (requestNumber == 2)
+                {
+                    return CreateTokenResponse(null, "Bearer");
+                }
+
+                if (requestNumber == 3)
+                {
+                    return CreateTokenResponse("access-token", "unsupported");
+                }
+
+                if (requestNumber == 4)
+                {
+                    OAuthTokenResponse invalidExpiry = CreateTokenResponse("access-token", "Bearer");
+                    invalidExpiry.ExpiresIn = 0;
+                    return invalidExpiry;
+                }
+
+                return CreateTokenResponse("recovered-token", "Bearer");
             });
-            OktaOAuthTokenProvider provider = CreateProvider(handler, new CountingClientAssertionProvider());
 
-            InvalidOperationException exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenAsync());
+            using (OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient))
+            {
+                InvalidOperationException missingResponse = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenResponseAsync());
+                InvalidOperationException missingToken = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenResponseAsync());
+                InvalidOperationException unsupportedType = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenResponseAsync());
+                InvalidOperationException invalidExpiry = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenResponseAsync());
+                OAuthTokenResponse recovered = await provider.GetAccessTokenResponseAsync();
 
-            StringAssert.Contains(exception.Message, "HTTP 502");
-            Assert.IsFalse(exception.Message.Contains("unexpected-secret-marker", StringComparison.Ordinal));
-            Assert.IsFalse(exception.Message.Contains("signed-assertion", StringComparison.Ordinal));
+                StringAssert.Contains(missingResponse.Message, "no token response");
+                StringAssert.Contains(missingToken.Message, "access_token");
+                StringAssert.Contains(unsupportedType.Message, "unsupported token_type");
+                StringAssert.Contains(invalidExpiry.Message, "positive expires_in");
+                Assert.AreEqual("recovered-token", recovered.AccessToken);
+                Assert.AreEqual(5, asynchronousClient.PostRequestCount);
+            }
         }
 
         [TestMethod]
-        public async Task IncludesSanitizedStandardOAuthErrorDetails()
+        public async Task TokenRequestFailureIsPropagatedAndNextRequestCanRecover()
         {
-            StubHttpMessageHandler handler = new StubHttpMessageHandler(requestNumber => CreateJsonResponse(HttpStatusCode.BadRequest, "{\"error\":\"invalid_client\",\"error_description\":\"Client authentication failed.\\r\\nCheck the configured key.\"}"));
-            OktaOAuthTokenProvider provider = CreateProvider(handler, new CountingClientAssertionProvider());
-
-            InvalidOperationException exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenAsync());
-
-            StringAssert.Contains(exception.Message, "invalid_client");
-            StringAssert.Contains(exception.Message, "Client authentication failed.  Check the configured key.");
-            Assert.IsFalse(exception.Message.Contains('\r'));
-            Assert.IsFalse(exception.Message.Contains('\n'));
-        }
-
-        private static StubHttpMessageHandler CreateSuccessHandler(string accessToken)
-        {
-            return new StubHttpMessageHandler(requestNumber => CreateJsonResponse(HttpStatusCode.OK, $"{{\"access_token\":\"{accessToken}\",\"token_type\":\"Bearer\",\"expires_in\":3600}}"));
-        }
-
-        private static HttpResponseMessage CreateJsonResponse(HttpStatusCode statusCode, string json)
-        {
-            return new HttpResponseMessage(statusCode)
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient((requestNumber, cancellationToken) =>
             {
-                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                if (requestNumber == 1)
+                {
+                    throw new InvalidOperationException("token endpoint failure");
+                }
+
+                return Task.FromResult(CreateTokenResponse("recovered-token", "Bearer"));
+            });
+
+            using (OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient))
+            {
+                InvalidOperationException exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => provider.GetAccessTokenResponseAsync());
+                OAuthTokenResponse recovered = await provider.GetAccessTokenResponseAsync();
+
+                Assert.AreEqual("token endpoint failure", exception.Message);
+                Assert.AreEqual("recovered-token", recovered.AccessToken);
+                Assert.AreEqual(2, asynchronousClient.PostRequestCount);
+            }
+        }
+
+        [TestMethod]
+        public async Task DisposalCancelsSharedTokenRequestAndRejectsFurtherUse()
+        {
+            TaskCompletionSource<bool> requestStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient(async (requestNumber, cancellationToken) =>
+            {
+                requestStarted.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return CreateTokenResponse("unreachable", "Bearer");
+            });
+            OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient);
+            Task<OAuthTokenResponse> pendingRequest = provider.GetAccessTokenResponseAsync();
+            await requestStarted.Task;
+
+            provider.Dispose();
+
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await pendingRequest);
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => provider.GetAccessTokenResponseAsync());
+            Assert.ThrowsExactly<ObjectDisposedException>(() => provider.GetDpopProofJwt());
+            Assert.ThrowsExactly<ObjectDisposedException>(() => provider.GetOAuthRetryPolicy());
+            provider.Dispose();
+        }
+
+        [TestMethod]
+        public async Task BearerUnauthorizedResponseRenewsTokenAndUpdatesRetryRequest()
+        {
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient(requestNumber => CreateTokenResponse($"access-token-{requestNumber}", "Bearer"));
+
+            using (OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient))
+            {
+                RestRequest request = await CreateAuthorizedRestRequest(provider);
+                StubHttpMessageHandler handler = new StubHttpMessageHandler((requestNumber, httpRequest) =>
+                    CreateHttpResponse(httpRequest.Headers.Authorization.Parameter == "access-token-1" ? HttpStatusCode.Unauthorized : HttpStatusCode.OK));
+                RestResponse response = await ExecuteWithOAuthRetryAsync(provider, handler, request);
+
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                Assert.AreEqual("Bearer access-token-2", GetRequestHeader(request, "Authorization"));
+                Assert.AreEqual(2, asynchronousClient.PostRequestCount);
+                Assert.AreEqual(2, handler.RequestCount);
+            }
+        }
+
+        [TestMethod]
+        public async Task ConcurrentUnauthorizedResponsesCauseSingleTokenRenewal()
+        {
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient(requestNumber => CreateTokenResponse($"access-token-{requestNumber}", "Bearer"));
+
+            using (OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient))
+            {
+                await provider.GetAccessTokenResponseAsync();
+                StubHttpMessageHandler handler = new StubHttpMessageHandler((requestNumber, httpRequest) =>
+                    CreateHttpResponse(httpRequest.Headers.Authorization.Parameter == "access-token-1" ? HttpStatusCode.Unauthorized : HttpStatusCode.OK));
+                RestRequest[] requests = await Task.WhenAll(Enumerable.Range(0, 20)
+                    .Select(index => CreateAuthorizedRestRequest(provider)));
+                Task<RestResponse>[] executions = requests
+                    .Select(async request =>
+                    {
+                        RestResponse response = await ExecuteWithOAuthRetryAsync(provider, handler, request);
+                        Assert.AreEqual("Bearer access-token-2", GetRequestHeader(request, "Authorization"));
+                        return response;
+                    })
+                    .ToArray();
+
+                RestResponse[] responses = await Task.WhenAll(executions);
+
+                Assert.IsTrue(responses.All(response => response.StatusCode == HttpStatusCode.OK));
+                Assert.AreEqual(2, asynchronousClient.PostRequestCount);
+                Assert.AreEqual(40, handler.RequestCount);
+            }
+        }
+
+        [TestMethod]
+        public async Task DpopNonceChallengeReusesTokenAndCreatesNonceBoundRetryProof()
+        {
+            StubAsynchronousClient asynchronousClient = new StubAsynchronousClient(requestNumber => CreateTokenResponse("access-token", "DPoP"));
+
+            using (OktaOAuthTokenProvider provider = CreateProvider(asynchronousClient))
+            {
+                RestRequest request = await CreateAuthorizedRestRequest(provider);
+                string initialProof = GetRequestHeader(request, "DPoP");
+                JsonElement initialJwk = ReadJwtPart(initialProof, 0).GetProperty("jwk");
+                StubHttpMessageHandler handler = new StubHttpMessageHandler((requestNumber, httpRequest) =>
+                    CreateHttpResponse(requestNumber == 1 ? HttpStatusCode.Unauthorized : HttpStatusCode.OK, requestNumber == 1 ? "server-nonce" : null));
+                RestResponse response = await ExecuteWithOAuthRetryAsync(provider, handler, request);
+                string retryProof = GetRequestHeader(request, "DPoP");
+                JwtSecurityToken retryJwt = ReadToken(retryProof);
+                JsonElement retryJwk = ReadJwtPart(retryProof, 0).GetProperty("jwk");
+
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                Assert.AreEqual("DPoP access-token", GetRequestHeader(request, "Authorization"));
+                Assert.AreEqual("server-nonce", retryJwt.Payload["nonce"].ToString());
+                Assert.AreEqual(initialJwk.GetProperty("n").GetString(), retryJwk.GetProperty("n").GetString());
+                Assert.AreNotEqual(initialProof, retryProof);
+                Assert.AreEqual(1, asynchronousClient.PostRequestCount);
+                Assert.AreEqual(2, handler.RequestCount);
+            }
+        }
+
+        private static OktaOAuthTokenProvider CreateProvider(StubAsynchronousClient asynchronousClient)
+        {
+            Configuration configuration = CreateConfiguration();
+            CountingClientAssertionProvider assertionProvider = new CountingClientAssertionProvider();
+            OktaClientAssertionJwtGenerator assertionGenerator = new OktaClientAssertionJwtGenerator(assertionProvider, TokenEndpoint, "client-id");
+            OktaDpopProofJwtGenerator dpopGenerator = new OktaDpopProofJwtGenerator(configuration);
+            OAuthApi oAuthApi = new OAuthApi(asynchronousClient, configuration, assertionGenerator, dpopGenerator);
+            return new OktaOAuthTokenProvider(configuration, oAuthApi, dpopGenerator, NullLogger.Instance);
+        }
+
+        private static Configuration CreateConfiguration()
+        {
+            return new Configuration
+            {
+                OktaDomain = "https://example.okta.com",
+                AuthorizationMode = AuthorizationMode.PrivateKey,
+                ClientId = "client-id",
+                PrivateKey = new CountingClientAssertionProvider().GetPublicJsonWebKeyConfiguration(),
+                Scopes = new HashSet<string>(new string[] { "okta.users.manage" }, StringComparer.Ordinal),
             };
         }
 
-        private static OktaOAuthTokenProvider CreateProvider(StubHttpMessageHandler handler, CountingClientAssertionProvider assertionProvider)
+        private static OAuthTokenResponse CreateTokenResponse(string accessToken, string tokenType)
         {
-            HttpClient httpClient = new HttpClient(handler);
-            return new OktaOAuthTokenProvider(TokenEndpoint, "client-id", new string[] { "okta.users.manage", "okta.groups.manage", "okta.schemas.read" }, assertionProvider, httpClient, NullLogger.Instance);
+            return new OAuthTokenResponse
+            {
+                AccessToken = accessToken,
+                TokenType = tokenType,
+                ExpiresIn = 3600,
+            };
         }
 
-        private static Dictionary<string, string> ParseForm(string body)
+        private static async Task<RestRequest> CreateAuthorizedRestRequest(OktaOAuthTokenProvider provider)
         {
-            return body.Split('&')
-                .Select(pair => pair.Split(new char[] { '=' }, 2))
-                .ToDictionary(
-                    pair => Uri.UnescapeDataString(pair[0].Replace("+", " ")),
-                    pair => Uri.UnescapeDataString(pair[1].Replace("+", " ")),
-                    StringComparer.Ordinal);
+            RequestOptions requestOptions = new RequestOptions();
+            await provider.AddOrUpdateAuthorizationHeader(requestOptions, "/api/v1/users", "GET");
+            RestRequest request = new RestRequest("/api/v1/users", Method.Get);
+
+            foreach (KeyValuePair<string, IList<string>> header in requestOptions.HeaderParameters)
+            {
+                foreach (string value in header.Value)
+                {
+                    request.AddHeader(header.Key, value);
+                }
+            }
+
+            return request;
+        }
+
+        private static async Task<RestResponse> ExecuteWithOAuthRetryAsync(OktaOAuthTokenProvider provider, StubHttpMessageHandler handler, RestRequest request)
+        {
+            RestClientOptions options = new RestClientOptions("https://example.okta.com")
+            {
+                ConfigureMessageHandler = existingHandler => handler,
+            };
+
+            using (RestClient client = new RestClient(options))
+            {
+                return await provider.GetOAuthRetryPolicy((outcome, retryCount, context) =>
+                {
+                    DefaultOAuthTokenProvider.AddOrUpdateAuthorizationHeader(context, request);
+                    return Task.CompletedTask;
+                }).ExecuteAsync(() => client.ExecuteAsync(request));
+            }
+        }
+
+        private static HttpResponseMessage CreateHttpResponse(HttpStatusCode statusCode, string dpopNonce = null)
+        {
+            HttpResponseMessage response = new HttpResponseMessage(statusCode)
+            {
+                Content = new StringContent("{}"),
+            };
+
+            if (!string.IsNullOrWhiteSpace(dpopNonce))
+            {
+                response.Headers.TryAddWithoutValidation("DPoP-Nonce", dpopNonce);
+            }
+
+            return response;
+        }
+
+        private static string GetRequestHeader(RestRequest request, string name)
+        {
+            Parameter header = request.Parameters.Single(parameter => string.Equals(parameter.Name, name, StringComparison.OrdinalIgnoreCase));
+            return header.Value.ToString();
+        }
+
+        private static JwtSecurityToken ReadToken(string proof)
+        {
+            return new JwtSecurityTokenHandler().ReadJwtToken(proof);
+        }
+
+        private static JsonElement ReadJwtPart(string jwt, int partIndex)
+        {
+            string[] parts = jwt.Split('.');
+            byte[] json = Base64UrlEncoder.DecodeBytes(parts[partIndex]);
+
+            using (JsonDocument document = JsonDocument.Parse(json))
+            {
+                return document.RootElement.Clone();
+            }
         }
     }
 }

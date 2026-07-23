@@ -1,221 +1,403 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using Okta.Sdk.Internal;
+using Okta.Sdk.Api;
+using Okta.Sdk.Client;
+using Polly;
+using RestSharp;
 
 namespace Lithnet.Okta.ManagementAgent
 {
-    internal class OktaOAuthTokenProvider : IOAuthTokenProvider
+    internal sealed class OktaOAuthTokenProvider : IOAuthTokenProvider, IDisposable
     {
-        private const string ClientAssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-        private static readonly TimeSpan RefreshBuffer = TimeSpan.FromMinutes(1);
-        private readonly Uri tokenEndpoint;
-        private readonly string clientId;
-        private readonly IReadOnlyList<string> scopes;
-        private readonly IClientAssertionProvider assertionProvider;
-        private readonly HttpClient httpClient;
+        private const string AccessTokenContextKey = "access_token";
+        private const string DpopJwtContextKey = "dpop_jwt";
+        private const string DpopNonceHeaderName = "DPoP-Nonce";
+        private const string TokenTypeContextKey = "token_type";
+        private static readonly TimeSpan MaximumRefreshBuffer = TimeSpan.FromMinutes(1);
+        private readonly IReadableConfiguration configuration;
+        private readonly OktaDpopProofJwtGenerator dpopProofJwtGenerator;
+        private readonly CancellationTokenSource lifetimeCancellation = new CancellationTokenSource();
+        private readonly CancellationToken lifetimeToken;
         private readonly ILogger logger;
-        private readonly SemaphoreSlim renewalLock = new SemaphoreSlim(1, 1);
-        private string accessToken;
-        private DateTimeOffset accessTokenExpiresAtUtc;
+        private readonly IOAuthApi oAuthApi;
+        private readonly object tokenLock = new object();
+        private OAuthTokenResponse cachedToken;
+        private DateTimeOffset cachedTokenUsableUntilUtc;
+        private bool disposed;
+        private Task<OAuthTokenResponse> tokenRequest;
 
-        public OktaOAuthTokenProvider(Uri tokenEndpoint, string clientId, IReadOnlyList<string> scopes, IClientAssertionProvider assertionProvider, HttpClient httpClient, ILogger logger)
+        public OktaOAuthTokenProvider(IReadableConfiguration configuration, IOAuthApi oAuthApi, OktaDpopProofJwtGenerator dpopProofJwtGenerator, ILogger logger)
         {
-            if (tokenEndpoint == null)
-            {
-                throw new ArgumentNullException(nameof(tokenEndpoint));
-            }
-
-            if (!tokenEndpoint.IsAbsoluteUri || tokenEndpoint.Scheme != Uri.UriSchemeHttps)
-            {
-                throw new ArgumentException("The OAuth token endpoint must be an absolute HTTPS URI.", nameof(tokenEndpoint));
-            }
-
-            if (string.IsNullOrWhiteSpace(clientId))
-            {
-                throw new ArgumentException("An OAuth client ID is required.", nameof(clientId));
-            }
-
-            if (scopes == null || scopes.Count == 0 || scopes.Any(string.IsNullOrWhiteSpace))
-            {
-                throw new ArgumentException("At least one non-empty OAuth scope is required.", nameof(scopes));
-            }
-
-            this.tokenEndpoint = tokenEndpoint;
-            this.clientId = clientId;
-            this.scopes = scopes;
-            this.assertionProvider = assertionProvider ?? throw new ArgumentNullException(nameof(assertionProvider));
-            this.httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+            this.configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+            this.oAuthApi = oAuthApi ?? throw new ArgumentNullException(nameof(oAuthApi));
+            this.dpopProofJwtGenerator = dpopProofJwtGenerator ?? throw new ArgumentNullException(nameof(dpopProofJwtGenerator));
             this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            this.lifetimeToken = this.lifetimeCancellation.Token;
         }
 
-        public async Task<string> GetAccessTokenAsync(bool forceRenew = false)
+        public Task<OAuthTokenResponse> GetAccessTokenResponseAsync(bool forceRenew = false, CancellationToken cancellationToken = default)
         {
-            if (!forceRenew && this.HasUsableCachedToken())
+            return this.GetAccessTokenResponseAsync(forceRenew, null, cancellationToken);
+        }
+
+        public AsyncPolicy<RestResponse> GetOAuthRetryPolicy(Func<DelegateResult<RestResponse>, int, Context, Task> onRetryAsyncFunc = null)
+        {
+            this.ThrowIfDisposed();
+
+            return Policy
+                .Handle<ApiException>(exception => exception.ErrorCode == 401)
+                .OrResult<RestResponse>(response => (int)response.StatusCode == 401)
+                .RetryAsync(2, async (outcome, retryCount, context) =>
+                    await this.OnOAuthRetryAsync(outcome, retryCount, context, onRetryAsyncFunc).ConfigureAwait(false));
+        }
+
+        public async Task AddOrUpdateAuthorizationHeader(RequestOptions requestOptions, string requestUri, string httpMethod, CancellationToken cancellationToken = default)
+        {
+            if (requestOptions == null)
             {
-                return this.accessToken;
+                throw new ArgumentNullException(nameof(requestOptions));
             }
 
-            await this.renewalLock.WaitAsync().ConfigureAwait(false);
+            OAuthTokenResponse token = await this.GetAccessTokenResponseAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            RemoveHeader(requestOptions, "Authorization");
+            RemoveHeader(requestOptions, "DPoP");
+            RemoveHeader(requestOptions, "x-okta-user-agent-extended");
+            requestOptions.HeaderParameters.Add("Authorization", $"{token.TokenType} {token.AccessToken}");
+
+            if (token.IsDpopBound)
+            {
+                Uri absoluteUri = this.CreateAbsoluteRequestUri(requestUri);
+                string dpopProof = this.GetDpopProofJwt(httpMethod: httpMethod, uri: absoluteUri.AbsoluteUri, accessToken: token.AccessToken);
+                requestOptions.HeaderParameters.Add("DPoP", dpopProof);
+                requestOptions.HeaderParameters.Add("x-okta-user-agent-extended", "isDPoP:true");
+            }
+        }
+
+        public string GetDpopProofJwt(string nonce = null, string httpMethod = null, string uri = null, string accessToken = null)
+        {
+            this.ThrowIfDisposed();
+            return this.dpopProofJwtGenerator.GenerateJwt(nonce, httpMethod, uri, accessToken);
+        }
+
+        public void Dispose()
+        {
+            lock (this.tokenLock)
+            {
+                if (this.disposed)
+                {
+                    return;
+                }
+
+                this.disposed = true;
+                this.cachedToken = null;
+                this.cachedTokenUsableUntilUtc = default;
+            }
 
             try
             {
-                if (!forceRenew && this.HasUsableCachedToken())
-                {
-                    return this.accessToken;
-                }
-
-                string clientAssertion = this.assertionProvider.CreateClientAssertion(this.tokenEndpoint, this.clientId);
-                Dictionary<string, string> fields = new Dictionary<string, string>
-                {
-                    { "grant_type", "client_credentials" },
-                    { "scope", string.Join(" ", this.scopes) },
-                    { "client_id", this.clientId },
-                    { "client_assertion_type", ClientAssertionType },
-                    { "client_assertion", clientAssertion },
-                };
-
-                using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, this.tokenEndpoint))
-                {
-                    request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                    request.Content = new FormUrlEncodedContent(fields);
-
-                    HttpResponseMessage response;
-
-                    try
-                    {
-                        response = await this.httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
-                    }
-                    catch (HttpRequestException ex)
-                    {
-                        throw new InvalidOperationException($"The OAuth token request to '{this.tokenEndpoint}' failed before a response was received.", ex);
-                    }
-
-                    using (response)
-                    {
-                        string responseBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-                        if (!response.IsSuccessStatusCode)
-                        {
-                            throw this.CreateTokenEndpointException(response, responseBody);
-                        }
-
-                        OAuthTokenResponse tokenResponse;
-
-                        try
-                        {
-                            tokenResponse = JsonSerializer.Deserialize<OAuthTokenResponse>(responseBody);
-                        }
-                        catch (JsonException ex)
-                        {
-                            throw new InvalidOperationException($"The OAuth token endpoint returned HTTP {(int)response.StatusCode}, but its response was not valid JSON.", ex);
-                        }
-
-                        this.ValidateTokenResponse(tokenResponse);
-                        this.accessToken = tokenResponse.AccessToken;
-                        this.accessTokenExpiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(tokenResponse.ExpiresIn);
-                        this.logger.LogInformation("Obtained an OAuth access token from {TokenEndpoint}; it expires at {ExpirationTimeUtc}", this.tokenEndpoint, this.accessTokenExpiresAtUtc);
-                        return this.accessToken;
-                    }
-                }
+                this.lifetimeCancellation.Cancel();
             }
             finally
             {
-                this.renewalLock.Release();
+                this.dpopProofJwtGenerator.Dispose();
+                this.lifetimeCancellation.Dispose();
             }
         }
 
-        private bool HasUsableCachedToken()
+        private async Task<OAuthTokenResponse> GetAccessTokenResponseAsync(bool forceRenew, string rejectedAccessToken, CancellationToken cancellationToken)
         {
-            return !string.IsNullOrEmpty(this.accessToken) && DateTimeOffset.UtcNow < this.accessTokenExpiresAtUtc.Subtract(RefreshBuffer);
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            TaskCompletionSource<OAuthTokenResponse> requestCompletion = null;
+            Task<OAuthTokenResponse> requestTask;
 
-        private void ValidateTokenResponse(OAuthTokenResponse tokenResponse)
-        {
-            if (tokenResponse == null)
+            lock (this.tokenLock)
             {
-                throw new InvalidOperationException("The OAuth token endpoint returned an empty JSON response.");
-            }
+                this.ThrowIfDisposed();
 
-            if (string.IsNullOrWhiteSpace(tokenResponse.AccessToken))
-            {
-                throw new InvalidOperationException("The OAuth token endpoint response did not contain an access_token.");
-            }
-
-            if (string.Equals(tokenResponse.TokenType, "DPoP", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException("The OAuth token endpoint issued a DPoP-bound token, which Okta SDK v5 cannot use. Disable DPoP for this service application.");
-            }
-
-            if (!string.Equals(tokenResponse.TokenType, "Bearer", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException($"The OAuth token endpoint returned unsupported token_type '{tokenResponse.TokenType ?? "(missing)"}'. Expected 'Bearer'.");
-            }
-
-            if (tokenResponse.ExpiresIn <= 0)
-            {
-                throw new InvalidOperationException("The OAuth token endpoint response did not contain a positive expires_in value.");
-            }
-        }
-
-        private InvalidOperationException CreateTokenEndpointException(HttpResponseMessage response, string responseBody)
-        {
-            string errorCode = null;
-            string errorDescription = null;
-
-            if (!string.IsNullOrWhiteSpace(responseBody))
-            {
-                try
+                if (this.tokenRequest != null)
                 {
-                    OAuthErrorResponse errorResponse = JsonSerializer.Deserialize<OAuthErrorResponse>(responseBody);
+                    requestTask = this.tokenRequest;
+                }
+                else if (this.CanUseCachedToken(forceRenew, rejectedAccessToken))
+                {
+                    return this.cachedToken;
+                }
+                else
+                {
+                    requestCompletion = new TaskCompletionSource<OAuthTokenResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    this.tokenRequest = requestCompletion.Task;
+                    requestTask = this.tokenRequest;
+                }
+            }
 
-                    if (errorResponse != null)
+            if (requestCompletion != null)
+            {
+                _ = this.CompleteTokenRequestAsync(requestCompletion);
+            }
+
+            return await AwaitWithCancellationAsync(requestTask, cancellationToken).ConfigureAwait(false);
+        }
+
+        private bool CanUseCachedToken(bool forceRenew, string rejectedAccessToken)
+        {
+            if (this.cachedToken == null || DateTimeOffset.UtcNow >= this.cachedTokenUsableUntilUtc)
+            {
+                return false;
+            }
+
+            if (!forceRenew)
+            {
+                return true;
+            }
+
+            return !string.IsNullOrEmpty(rejectedAccessToken) &&
+                   !string.Equals(this.cachedToken.AccessToken, rejectedAccessToken, StringComparison.Ordinal);
+        }
+
+        private async Task CompleteTokenRequestAsync(TaskCompletionSource<OAuthTokenResponse> requestCompletion)
+        {
+            try
+            {
+                OAuthTokenResponse response = await this.oAuthApi.GetBearerTokenAsync(this.lifetimeToken).ConfigureAwait(false);
+                ValidateTokenResponse(response);
+                DateTimeOffset usableUntilUtc = CalculateUsableUntilUtc(response.ExpiresIn);
+
+                lock (this.tokenLock)
+                {
+                    if (this.disposed)
                     {
-                        errorCode = SanitizeErrorValue(errorResponse.Error);
-                        errorDescription = SanitizeErrorValue(errorResponse.ErrorDescription);
+                        throw new ObjectDisposedException(nameof(OktaOAuthTokenProvider));
                     }
+
+                    this.cachedToken = response;
+                    this.cachedTokenUsableUntilUtc = usableUntilUtc;
+                    this.tokenRequest = null;
                 }
-                catch (JsonException)
+
+                this.logger.LogInformation("Obtained an OAuth {TokenType} access token; cached until {UsableUntilUtc}", response.TokenType, usableUntilUtc);
+                requestCompletion.TrySetResult(response);
+            }
+            catch (OperationCanceledException) when (this.lifetimeToken.IsCancellationRequested)
+            {
+                lock (this.tokenLock)
                 {
+                    this.tokenRequest = null;
                 }
+
+                requestCompletion.TrySetCanceled(this.lifetimeToken);
             }
-
-            string message = $"The OAuth token endpoint returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).";
-
-            if (!string.IsNullOrEmpty(errorCode))
+            catch (Exception ex)
             {
-                message += $" Error: {errorCode}.";
-            }
+                lock (this.tokenLock)
+                {
+                    this.tokenRequest = null;
+                }
 
-            if (!string.IsNullOrEmpty(errorDescription))
-            {
-                message += $" Description: {errorDescription}.";
+                requestCompletion.TrySetException(ex);
+                _ = requestCompletion.Task.Exception;
             }
-
-            return new InvalidOperationException(message);
         }
 
-        private static string SanitizeErrorValue(string value)
+        private async Task OnOAuthRetryAsync(DelegateResult<RestResponse> outcome, int retryCount, Context context, Func<DelegateResult<RestResponse>, int, Context, Task> onRetryAsyncFunc)
         {
+            RestRequest request = outcome.Result == null ? null : outcome.Result.Request;
+            string rejectedAccessToken = GetAccessToken(request);
+            string dpopNonce = GetDpopNonce(outcome);
+            OAuthTokenResponse token;
+
+            if (!string.IsNullOrWhiteSpace(dpopNonce))
+            {
+                token = await this.GetAccessTokenResponseAsync(cancellationToken: this.lifetimeToken).ConfigureAwait(false);
+            }
+            else
+            {
+                token = await this.GetAccessTokenResponseAsync(true, rejectedAccessToken, this.lifetimeToken).ConfigureAwait(false);
+            }
+
+            SetContextValue(context, AccessTokenContextKey, token.AccessToken);
+            SetContextValue(context, TokenTypeContextKey, token.TokenType);
+
+            if (token.IsDpopBound)
+            {
+                if (request == null)
+                {
+                    throw new InvalidOperationException("The SDK did not provide the failed request required to generate a DPoP retry proof.");
+                }
+
+                Uri absoluteUri = this.CreateAbsoluteRequestUri(ExpandRequestResource(request));
+                string dpopProof = this.GetDpopProofJwt(dpopNonce, request.Method.ToString().ToUpperInvariant(), absoluteUri.AbsoluteUri, token.AccessToken);
+                SetContextValue(context, DpopJwtContextKey, dpopProof);
+            }
+
+            if (onRetryAsyncFunc != null)
+            {
+                await onRetryAsyncFunc(outcome, retryCount, context).ConfigureAwait(false);
+            }
+        }
+
+        private Uri CreateAbsoluteRequestUri(string requestUri)
+        {
+            if (string.IsNullOrWhiteSpace(requestUri))
+            {
+                throw new InvalidOperationException("The SDK did not provide a request URI required for DPoP proof generation.");
+            }
+
+            if (!Uri.TryCreate(requestUri, UriKind.RelativeOrAbsolute, out Uri parsedUri))
+            {
+                throw new InvalidOperationException("The SDK provided an invalid request URI for DPoP proof generation.");
+            }
+
+            Uri absoluteUri = parsedUri.IsAbsoluteUri
+                ? parsedUri
+                : new Uri(new Uri(this.configuration.OktaDomain, UriKind.Absolute), parsedUri);
+
+            if (!string.Equals(absoluteUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The DPoP request URI must use HTTPS.");
+            }
+
+            return absoluteUri;
+        }
+
+        private static void ValidateTokenResponse(OAuthTokenResponse response)
+        {
+            if (response == null)
+            {
+                throw new InvalidOperationException("The Okta OAuth token endpoint returned no token response.");
+            }
+
+            if (string.IsNullOrWhiteSpace(response.AccessToken))
+            {
+                throw new InvalidOperationException("The Okta OAuth token response did not contain an access_token.");
+            }
+
+            if (string.Equals(response.TokenType, "Bearer", StringComparison.OrdinalIgnoreCase))
+            {
+                response.TokenType = "Bearer";
+            }
+            else if (string.Equals(response.TokenType, "DPoP", StringComparison.OrdinalIgnoreCase))
+            {
+                response.TokenType = "DPoP";
+            }
+            else
+            {
+                throw new InvalidOperationException($"The Okta OAuth token response contained unsupported token_type '{response.TokenType ?? "(missing)"}'. Expected 'Bearer' or 'DPoP'.");
+            }
+
+            if (response.ExpiresIn <= 0)
+            {
+                throw new InvalidOperationException("The Okta OAuth token response did not contain a positive expires_in value.");
+            }
+        }
+
+        private static DateTimeOffset CalculateUsableUntilUtc(int expiresInSeconds)
+        {
+            TimeSpan lifetime = TimeSpan.FromSeconds(expiresInSeconds);
+            TimeSpan refreshBuffer = TimeSpan.FromTicks(Math.Min(MaximumRefreshBuffer.Ticks, Math.Max(TimeSpan.FromSeconds(1).Ticks, lifetime.Ticks / 10)));
+            return DateTimeOffset.UtcNow.Add(lifetime).Subtract(refreshBuffer);
+        }
+
+        private static string ExpandRequestResource(RestRequest request)
+        {
+            return request.Parameters
+                .Where(parameter => parameter.Type == ParameterType.UrlSegment)
+                .Aggregate(request.Resource, (current, parameter) => current.Replace("{" + parameter.Name + "}", parameter.Value == null ? string.Empty : parameter.Value.ToString()));
+        }
+
+        private static string GetAccessToken(RestRequest request)
+        {
+            if (request == null)
+            {
+                return null;
+            }
+
+            Parameter authorization = request.Parameters.FirstOrDefault(parameter =>
+                string.Equals(parameter.Name, "Authorization", StringComparison.OrdinalIgnoreCase));
+            string value = authorization == null ? null : authorization.Value == null ? null : authorization.Value.ToString();
+
             if (string.IsNullOrWhiteSpace(value))
             {
                 return null;
             }
 
-            string sanitized = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            string[] parts = value.Split(new char[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length == 2 ? parts[1] : null;
+        }
 
-            if (sanitized.Length > 512)
+        private static string GetDpopNonce(DelegateResult<RestResponse> outcome)
+        {
+            if (outcome.Result != null && outcome.Result.Headers != null)
             {
-                sanitized = sanitized.Substring(0, 512);
+                HeaderParameter header = outcome.Result.Headers.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Name, DpopNonceHeaderName, StringComparison.OrdinalIgnoreCase));
+
+                if (header != null && header.Value != null)
+                {
+                    return header.Value.ToString();
+                }
             }
 
-            return sanitized;
+            ApiException apiException = outcome.Exception as ApiException;
+
+            if (apiException != null && apiException.Headers != null && apiException.Headers.TryGetValue(DpopNonceHeaderName, out System.Collections.Generic.IList<string> values))
+            {
+                return values.FirstOrDefault();
+            }
+
+            return null;
+        }
+
+        private static void RemoveHeader(RequestOptions requestOptions, string name)
+        {
+            foreach (string existingName in requestOptions.HeaderParameters.Keys.Where(key => string.Equals(key, name, StringComparison.OrdinalIgnoreCase)).ToArray())
+            {
+                requestOptions.HeaderParameters.Remove(existingName);
+            }
+        }
+
+        private static void SetContextValue(Context context, string key, object value)
+        {
+            string existingKey = context.Keys.FirstOrDefault(candidate => string.Equals(candidate, key, StringComparison.OrdinalIgnoreCase));
+
+            if (existingKey != null)
+            {
+                context.Remove(existingKey);
+            }
+
+            context.Add(key, value);
+        }
+
+        private static async Task<OAuthTokenResponse> AwaitWithCancellationAsync(Task<OAuthTokenResponse> task, CancellationToken cancellationToken)
+        {
+            if (!cancellationToken.CanBeCanceled || task.IsCompleted)
+            {
+                return await task.ConfigureAwait(false);
+            }
+
+            TaskCompletionSource<bool> cancellationCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using (cancellationToken.Register(() => cancellationCompletion.TrySetResult(true)))
+            {
+                Task completedTask = await Task.WhenAny(task, cancellationCompletion.Task).ConfigureAwait(false);
+
+                if (completedTask != task)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+            }
+
+            return await task.ConfigureAwait(false);
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (this.disposed)
+            {
+                throw new ObjectDisposedException(nameof(OktaOAuthTokenProvider));
+            }
         }
     }
 }

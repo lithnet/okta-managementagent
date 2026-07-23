@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent.Tests
 {
@@ -19,6 +20,17 @@ namespace Lithnet.Okta.ManagementAgent.Tests
             this.LastTokenEndpoint = tokenEndpoint;
             this.LastClientId = clientId;
             return "signed-assertion";
+        }
+
+        public JsonWebKeyConfiguration GetPublicJsonWebKeyConfiguration()
+        {
+            return new JsonWebKeyConfiguration
+            {
+                Kid = "test-key",
+                Kty = "RSA",
+                N = "test-modulus",
+                E = "AQAB",
+            };
         }
     }
 }

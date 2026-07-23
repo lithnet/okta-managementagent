@@ -3,6 +3,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.IdentityModel.Tokens;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent
 {
@@ -11,6 +12,7 @@ namespace Lithnet.Okta.ManagementAgent
         private readonly X509Certificate2 certificate;
         private readonly string keyId;
         private readonly string signingAlgorithm;
+        private readonly JsonWebKeyConfiguration publicJsonWebKeyConfiguration;
 
         public X509CertificateClientAssertionProvider(ICertificateProvider certificateProvider, string certificateThumbprint)
         {
@@ -28,6 +30,7 @@ namespace Lithnet.Okta.ManagementAgent
 
             this.keyId = WindowsCertificateProvider.NormalizeThumbprint(this.certificate.Thumbprint);
             this.signingAlgorithm = this.ValidateCertificateForSigning();
+            this.publicJsonWebKeyConfiguration = this.CreatePublicJsonWebKeyConfiguration();
         }
 
         public string CreateClientAssertion(Uri tokenEndpoint, string clientId)
@@ -48,6 +51,12 @@ namespace Lithnet.Okta.ManagementAgent
                         ECDsaSecurityKey securityKey = new ECDsaSecurityKey(privateKey)
                         {
                             KeyId = this.keyId,
+                            // The private-key handle is scoped to this assertion. IdentityModel's default
+                            // signature-provider cache would retain the handle after it is disposed here.
+                            CryptoProviderFactory = new CryptoProviderFactory
+                            {
+                                CacheSignatureProviders = false,
+                            },
                         };
 
                         return ClientAssertionBuilder.Create(securityKey, this.signingAlgorithm, this.keyId, tokenEndpoint, clientId);
@@ -57,6 +66,10 @@ namespace Lithnet.Okta.ManagementAgent
                 X509SecurityKey x509SecurityKey = new X509SecurityKey(this.certificate)
                 {
                     KeyId = this.keyId,
+                    CryptoProviderFactory = new CryptoProviderFactory
+                    {
+                        CacheSignatureProviders = false,
+                    },
                 };
 
                 return ClientAssertionBuilder.Create(x509SecurityKey, this.signingAlgorithm, this.keyId, tokenEndpoint, clientId);
@@ -65,6 +78,64 @@ namespace Lithnet.Okta.ManagementAgent
             {
                 throw new InvalidOperationException($"The private key for certificate '{this.keyId}' could not sign the OAuth client assertion. Ensure the identity running the management agent has read access to the private key.", ex);
             }
+        }
+
+        public JsonWebKeyConfiguration GetPublicJsonWebKeyConfiguration()
+        {
+            return new JsonWebKeyConfiguration
+            {
+                Kid = this.publicJsonWebKeyConfiguration.Kid,
+                Kty = this.publicJsonWebKeyConfiguration.Kty,
+                N = this.publicJsonWebKeyConfiguration.N,
+                E = this.publicJsonWebKeyConfiguration.E,
+                Crv = this.publicJsonWebKeyConfiguration.Crv,
+                X = this.publicJsonWebKeyConfiguration.X,
+                Y = this.publicJsonWebKeyConfiguration.Y,
+            };
+        }
+
+        private JsonWebKeyConfiguration CreatePublicJsonWebKeyConfiguration()
+        {
+            using (RSA rsa = this.certificate.GetRSAPublicKey())
+            {
+                if (rsa != null)
+                {
+                    RSAParameters parameters = rsa.ExportParameters(false);
+                    return new JsonWebKeyConfiguration
+                    {
+                        Kid = this.keyId,
+                        Kty = "RSA",
+                        N = Base64UrlEncoder.Encode(parameters.Modulus),
+                        E = Base64UrlEncoder.Encode(parameters.Exponent),
+                    };
+                }
+            }
+
+            using (ECDsa ecdsa = this.certificate.GetECDsaPublicKey())
+            {
+                if (ecdsa != null)
+                {
+                    ECParameters parameters = ecdsa.ExportParameters(false);
+                    string curveIdentifier = parameters.Curve.Oid.Value;
+
+                    if (!OktaSigningAlgorithms.TryGetJwkCurveName(curveIdentifier, out string curveName) &&
+                        !OktaSigningAlgorithms.TryGetJwkCurveName(parameters.Curve.Oid.FriendlyName, out curveName))
+                    {
+                        throw new InvalidOperationException($"Certificate '{this.keyId}' uses an EC curve that cannot be represented as a supported JWK.");
+                    }
+
+                    return new JsonWebKeyConfiguration
+                    {
+                        Kid = this.keyId,
+                        Kty = "EC",
+                        Crv = curveName,
+                        X = Base64UrlEncoder.Encode(parameters.Q.X),
+                        Y = Base64UrlEncoder.Encode(parameters.Q.Y),
+                    };
+                }
+            }
+
+            throw new InvalidOperationException($"Certificate '{this.keyId}' does not contain a supported public key.");
         }
 
         private string ValidateCertificateForSigning()

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Security;
 using System.Text;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent
 {
@@ -28,6 +29,11 @@ namespace Lithnet.Okta.ManagementAgent
         public string CreateClientAssertion(Uri tokenEndpoint, string clientId)
         {
             return this.assertionProvider.CreateClientAssertion(tokenEndpoint, clientId);
+        }
+
+        public JsonWebKeyConfiguration GetPublicJsonWebKeyConfiguration()
+        {
+            return this.assertionProvider.GetPublicJsonWebKeyConfiguration();
         }
 
         private static string ValidateAndNormalizePath(string privateJsonWebKeyFilePath)

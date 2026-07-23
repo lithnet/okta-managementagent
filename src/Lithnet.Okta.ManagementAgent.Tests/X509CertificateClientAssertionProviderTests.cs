@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent.Tests
 {
@@ -51,6 +52,21 @@ namespace Lithnet.Okta.ManagementAgent.Tests
         public void CreatesAUniqueJwtIdForEveryAssertion()
         {
             using (X509Certificate2 certificate = CreateRsaCertificate(2048))
+            {
+                Uri tokenEndpoint = new Uri("https://example.okta.com/oauth2/v1/token");
+                X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint);
+
+                JwtSecurityToken first = new JwtSecurityTokenHandler().ReadJwtToken(provider.CreateClientAssertion(tokenEndpoint, "client-id"));
+                JwtSecurityToken second = new JwtSecurityTokenHandler().ReadJwtToken(provider.CreateClientAssertion(tokenEndpoint, "client-id"));
+
+                Assert.AreNotEqual(first.Id, second.Id);
+            }
+        }
+
+        [TestMethod]
+        public void CreatesMultipleAssertionsWithSameEcCertificate()
+        {
+            using (X509Certificate2 certificate = CreateEcCertificate("P-256"))
             {
                 Uri tokenEndpoint = new Uri("https://example.okta.com/oauth2/v1/token");
                 X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint);
@@ -114,6 +130,49 @@ namespace Lithnet.Okta.ManagementAgent.Tests
             {
                 InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint));
                 StringAssert.Contains(exception.Message, "at least 2048 bits");
+            }
+        }
+
+        [TestMethod]
+        public void ReturnsRsaPublicDescriptorWithoutPrivateMaterial()
+        {
+            using (X509Certificate2 certificate = CreateRsaCertificate(2048))
+            {
+                X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint);
+
+                JsonWebKeyConfiguration descriptor = provider.GetPublicJsonWebKeyConfiguration();
+
+                Assert.AreEqual(WindowsCertificateProvider.NormalizeThumbprint(certificate.Thumbprint), descriptor.Kid);
+                Assert.AreEqual("RSA", descriptor.Kty);
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.N));
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.E));
+                Assert.IsNull(descriptor.D);
+                Assert.IsNull(descriptor.P);
+                Assert.IsNull(descriptor.Q);
+                Assert.IsNull(descriptor.Dp);
+                Assert.IsNull(descriptor.Dq);
+                Assert.IsNull(descriptor.Qi);
+            }
+        }
+
+        [TestMethod]
+        [DataRow("P-256")]
+        [DataRow("P-384")]
+        [DataRow("P-521")]
+        public void ReturnsEcPublicDescriptorWithoutPrivateMaterial(string curveName)
+        {
+            using (X509Certificate2 certificate = CreateEcCertificate(curveName))
+            {
+                X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint);
+
+                JsonWebKeyConfiguration descriptor = provider.GetPublicJsonWebKeyConfiguration();
+
+                Assert.AreEqual(WindowsCertificateProvider.NormalizeThumbprint(certificate.Thumbprint), descriptor.Kid);
+                Assert.AreEqual("EC", descriptor.Kty);
+                Assert.AreEqual(curveName, descriptor.Crv);
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.X));
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.Y));
+                Assert.IsNull(descriptor.D);
             }
         }
 

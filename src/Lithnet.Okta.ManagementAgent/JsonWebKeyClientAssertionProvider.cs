@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Security.Cryptography;
 using Microsoft.IdentityModel.Tokens;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent
 {
@@ -10,6 +11,7 @@ namespace Lithnet.Okta.ManagementAgent
         private readonly SecurityKey signingKey;
         private readonly string signingAlgorithm;
         private readonly string keyId;
+        private readonly JsonWebKeyConfiguration publicJsonWebKeyConfiguration;
 
         public JsonWebKeyClientAssertionProvider(string privateJsonWebKey)
         {
@@ -31,9 +33,16 @@ namespace Lithnet.Okta.ManagementAgent
 
             this.ValidateCommonParameters(jsonWebKey);
             this.signingKey = this.CreateAndValidateSigningKey(jsonWebKey);
+            // Keep private JWK material scoped to this provider instead of IdentityModel's
+            // process-wide signature-provider cache.
+            this.signingKey.CryptoProviderFactory = new CryptoProviderFactory
+            {
+                CacheSignatureProviders = false,
+            };
             this.signingAlgorithm = jsonWebKey.Alg;
             this.keyId = jsonWebKey.Kid;
             this.signingKey.KeyId = this.keyId;
+            this.publicJsonWebKeyConfiguration = CreatePublicJsonWebKeyConfiguration(jsonWebKey);
         }
 
         public string CreateClientAssertion(Uri tokenEndpoint, string clientId)
@@ -46,6 +55,39 @@ namespace Lithnet.Okta.ManagementAgent
             {
                 throw new InvalidOperationException($"The private JWK with key ID '{this.keyId}' could not sign the OAuth client assertion.", ex);
             }
+        }
+
+        public JsonWebKeyConfiguration GetPublicJsonWebKeyConfiguration()
+        {
+            return ClonePublicJsonWebKeyConfiguration(this.publicJsonWebKeyConfiguration);
+        }
+
+        private static JsonWebKeyConfiguration CreatePublicJsonWebKeyConfiguration(JsonWebKey jsonWebKey)
+        {
+            return new JsonWebKeyConfiguration
+            {
+                Kid = jsonWebKey.Kid,
+                Kty = jsonWebKey.Kty,
+                N = jsonWebKey.N,
+                E = jsonWebKey.E,
+                Crv = jsonWebKey.Crv,
+                X = jsonWebKey.X,
+                Y = jsonWebKey.Y,
+            };
+        }
+
+        private static JsonWebKeyConfiguration ClonePublicJsonWebKeyConfiguration(JsonWebKeyConfiguration source)
+        {
+            return new JsonWebKeyConfiguration
+            {
+                Kid = source.Kid,
+                Kty = source.Kty,
+                N = source.N,
+                E = source.E,
+                Crv = source.Crv,
+                X = source.X,
+                Y = source.Y,
+            };
         }
 
         private void ValidateCommonParameters(JsonWebKey jsonWebKey)

@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent.Tests
 {
@@ -171,6 +172,48 @@ namespace Lithnet.Okta.ManagementAgent.Tests
                 InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => new JsonWebKeyClientAssertionProvider(privateJwk));
 
                 StringAssert.Contains(exception.Message, "'key_ops' values do not permit signing");
+            }
+        }
+
+        [TestMethod]
+        public void ReturnsRsaPublicDescriptorWithoutPrivateMaterial()
+        {
+            using (RSA rsa = RSA.Create(2048))
+            {
+                string privateJwk = TestJsonWebKeyFactory.CreateRsaJwk(rsa, SecurityAlgorithms.RsaSha256, "rsa-key", true);
+                JsonWebKeyClientAssertionProvider provider = new JsonWebKeyClientAssertionProvider(privateJwk);
+
+                JsonWebKeyConfiguration descriptor = provider.GetPublicJsonWebKeyConfiguration();
+
+                Assert.AreEqual("rsa-key", descriptor.Kid);
+                Assert.AreEqual("RSA", descriptor.Kty);
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.N));
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.E));
+                Assert.IsNull(descriptor.D);
+                Assert.IsNull(descriptor.P);
+                Assert.IsNull(descriptor.Q);
+                Assert.IsNull(descriptor.Dp);
+                Assert.IsNull(descriptor.Dq);
+                Assert.IsNull(descriptor.Qi);
+            }
+        }
+
+        [TestMethod]
+        public void ReturnsEcPublicDescriptorWithoutPrivateMaterial()
+        {
+            using (ECDsa ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+            {
+                string privateJwk = TestJsonWebKeyFactory.CreateEcJwk(ecdsa, OktaSigningAlgorithms.P256, SecurityAlgorithms.EcdsaSha256, "ec-key", true);
+                JsonWebKeyClientAssertionProvider provider = new JsonWebKeyClientAssertionProvider(privateJwk);
+
+                JsonWebKeyConfiguration descriptor = provider.GetPublicJsonWebKeyConfiguration();
+
+                Assert.AreEqual("ec-key", descriptor.Kid);
+                Assert.AreEqual("EC", descriptor.Kty);
+                Assert.AreEqual(OktaSigningAlgorithms.P256, descriptor.Crv);
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.X));
+                Assert.IsFalse(string.IsNullOrWhiteSpace(descriptor.Y));
+                Assert.IsNull(descriptor.D);
             }
         }
 

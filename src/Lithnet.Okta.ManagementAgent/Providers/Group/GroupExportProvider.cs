@@ -5,18 +5,19 @@ using System.Threading.Tasks;
 using Lithnet.Ecma2Framework;
 using Microsoft.Extensions.Logging;
 using Microsoft.MetadirectoryServices;
-using Okta.Sdk;
+using Okta.Sdk.Api;
+using Okta.Sdk.Model;
 
 namespace Lithnet.Okta.ManagementAgent
 {
     internal class GroupExportProvider : IObjectExportProvider
     {
-        private readonly IOktaClient client;
+        private readonly IGroupApi groupApi;
         private readonly ILogger<GroupExportProvider> logger;
 
         public GroupExportProvider(OktaClientProvider clientProvider, ILogger<GroupExportProvider> logger)
         {
-            this.client = clientProvider.GetClient();
+            this.groupApi = clientProvider.GetGroupApi();
             this.logger = logger;
         }
 
@@ -53,24 +54,27 @@ namespace Lithnet.Okta.ManagementAgent
 
         private async Task<CSEntryChangeResult> PutCSEntryChangeDeleteAsync(CSEntryChange csentry, CancellationToken token)
         {
-            await this.client.Groups.DeleteGroupAsync(csentry.DN, token);
+            await this.groupApi.DeleteGroupAsync(csentry.DN, token);
             return CSEntryChangeResult.Create(csentry.Identifier, null, MAExportError.Success);
         }
 
         private async Task<CSEntryChangeResult> PutCSEntryChangeAddAsync(CSEntryChange csentry, CancellationToken token)
         {
-            CreateGroupOptions options = new CreateGroupOptions();
+            AddGroupRequest request = new AddGroupRequest
+            {
+                Profile = new OktaUserGroupProfile(),
+            };
             IList<string> members = new List<string>();
 
             foreach (AttributeChange change in csentry.AttributeChanges)
             {
                 if (change.Name == "name")
                 {
-                    options.Name = change.GetValueAdd<string>();
+                    request.Profile.Name = change.GetValueAdd<string>();
                 }
                 else if (change.Name == "description")
                 {
-                    options.Description = change.GetValueAdd<string>();
+                    request.Profile.Description = change.GetValueAdd<string>();
                 }
                 else if (change.Name == "member")
                 {
@@ -78,11 +82,11 @@ namespace Lithnet.Okta.ManagementAgent
                 }
             }
 
-            IGroup result = await this.client.Groups.CreateGroupAsync(options, token);
+            Group result = await this.groupApi.AddGroupAsync(request, token);
 
             foreach (string member in members)
             {
-                await this.client.Groups.AddUserToGroupAsync(result.Id, member, token);
+                await this.groupApi.AssignUserToGroupAsync(result.Id, member, token);
             }
 
             List<AttributeChange> anchorChanges = new List<AttributeChange>();
@@ -93,7 +97,8 @@ namespace Lithnet.Okta.ManagementAgent
 
         private async Task<CSEntryChangeResult> PutCSEntryChangeUpdateAsync(CSEntryChange csentry, CancellationToken token)
         {
-            IGroup group = null;
+            Group group = null;
+            OktaUserGroupProfile profile = null;
 
             foreach (AttributeChange change in csentry.AttributeChanges)
             {
@@ -101,40 +106,64 @@ namespace Lithnet.Okta.ManagementAgent
                 {
                     if (group == null)
                     {
-                        group = await this.client.Groups.GetGroupAsync(csentry.DN, token);
+                        group = await this.groupApi.GetGroupAsync(csentry.DN, token);
+                        profile = GetWritableProfile(group);
                     }
 
-                    group.Profile.Name = change.GetValueAdd<string>();
+                    profile.Name = change.GetValueAdd<string>();
                 }
                 else if (change.Name == "description")
                 {
                     if (group == null)
                     {
-                        group = await this.client.Groups.GetGroupAsync(csentry.DN, token);
+                        group = await this.groupApi.GetGroupAsync(csentry.DN, token);
+                        profile = GetWritableProfile(group);
                     }
 
-                    group.Profile.Description = change.GetValueAdd<string>();
+                    profile.Description = change.GetValueAdd<string>();
                 }
                 else if (change.Name == "member")
                 {
                     foreach (string add in change.GetValueAdds<string>())
                     {
-                        await this.client.Groups.AddUserToGroupAsync(csentry.DN, add, token);
+                        await this.groupApi.AssignUserToGroupAsync(csentry.DN, add, token);
                     }
 
                     foreach (string delete in change.GetValueDeletes<string>())
                     {
-                        await this.client.Groups.RemoveUserFromGroupAsync(csentry.DN, delete, token);
+                        await this.groupApi.UnassignUserFromGroupAsync(csentry.DN, delete, token);
                     }
                 }
             }
 
             if (group != null)
             {
-                await this.client.Groups.UpdateGroupAsync(group, csentry.DN, token);
+                await this.groupApi.ReplaceGroupAsync(csentry.DN, new AddGroupRequest { Profile = profile }, token);
             }
 
             return CSEntryChangeResult.Create(csentry.Identifier, null, MAExportError.Success);
+        }
+
+        private static OktaUserGroupProfile GetWritableProfile(Group group)
+        {
+            if (group == null)
+            {
+                throw new InvalidOperationException("Okta returned no group for the requested update.");
+            }
+
+            if (group.Profile == null || group.Profile.ActualInstance == null)
+            {
+                throw new InvalidOperationException($"Okta group '{group.Id}' did not contain a profile.");
+            }
+
+            OktaUserGroupProfile profile = group.Profile.ActualInstance as OktaUserGroupProfile;
+
+            if (profile == null)
+            {
+                throw new InvalidOperationException($"Okta group '{group.Id}' is not an Okta-managed group and its profile cannot be updated by this management agent.");
+            }
+
+            return profile;
         }
     }
 }

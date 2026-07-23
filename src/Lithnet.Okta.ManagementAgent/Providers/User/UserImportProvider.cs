@@ -7,13 +7,15 @@ using Lithnet.Ecma2Framework;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.MetadirectoryServices;
-using Okta.Sdk;
+using Okta.Sdk.Api;
+using Okta.Sdk.Model;
 
 namespace Lithnet.Okta.ManagementAgent
 {
-    internal class UserImportProvider : ProducerConsumerImportProvider<IUser>
+    internal class UserImportProvider : ProducerConsumerImportProvider<User>
     {
-        private readonly IOktaClient client;
+        private readonly IUserApi userApi;
+        private readonly IUserFactorApi userFactorApi;
         private readonly GlobalOptions globalOptions;
         private readonly OktaMAConfigSection maConfig;
         private readonly ILogger<UserImportProvider> logger;
@@ -23,7 +25,8 @@ namespace Lithnet.Okta.ManagementAgent
         public UserImportProvider(OktaClientProvider clientProvider, IOptions<GlobalOptions> globalOptions, IOptions<OktaMAConfigSection> maConfig, ILogger<UserImportProvider> logger)
             : base(logger)
         {
-            this.client = clientProvider.GetClient();
+            this.userApi = clientProvider.GetUserApi();
+            this.userFactorApi = clientProvider.GetUserFactorApi();
             this.globalOptions = globalOptions.Value;
             this.maConfig = maConfig.Value;
             this.logger = logger;
@@ -34,7 +37,7 @@ namespace Lithnet.Okta.ManagementAgent
             return Task.FromResult(type.Name == "user");
         }
 
-        protected override async Task<AttributeChange> CreateAttributeChangeAsync(SchemaAttribute type, ObjectModificationType modificationType, IUser item, CancellationToken cancellationToken)
+        protected override async Task<AttributeChange> CreateAttributeChangeAsync(SchemaAttribute type, ObjectModificationType modificationType, User item, CancellationToken cancellationToken)
         {
             AttributeChange change = null;
 
@@ -48,12 +51,12 @@ namespace Lithnet.Okta.ManagementAgent
             }
             else if (type.Name == "suspended")
             {
-                change = AttributeChange.CreateAttributeAdd(type.Name, item.Status == UserStatus.Suspended);
+                change = AttributeChange.CreateAttributeAdd(type.Name, item.Status != null && string.Equals(item.Status.Value, "SUSPENDED", StringComparison.Ordinal));
             }
             else if (type.Name == "enrolledFactors")
             {
                 List<object> items = new List<object>();
-                await foreach (var factor in item.ListFactors())
+                await foreach (UserFactor factor in this.userFactorApi.ListFactors(item.Id, cancellationToken).WithCancellation(cancellationToken))
                 {
                     items.Add($"{factor.Provider}/{factor.FactorType}");
                 }
@@ -66,7 +69,7 @@ namespace Lithnet.Okta.ManagementAgent
             else if (type.Name == "availableFactors")
             {
                 List<object> items = new List<object>();
-                await foreach (var factor in item.ListSupportedFactors().WithCancellation(cancellationToken))
+                await foreach (UserFactorSupported factor in this.userFactorApi.ListSupportedFactors(item.Id, cancellationToken).WithCancellation(cancellationToken))
                 {
                     items.Add($"{factor.Provider}/{factor.FactorType}");
                 }
@@ -78,9 +81,7 @@ namespace Lithnet.Okta.ManagementAgent
             }
             else
             {
-                Resource profile = item.GetProperty<Resource>("profile");
-
-                object value = item.GetProperty<object>(type.Name) ?? profile.GetProperty<object>(type.Name);
+                object value = OktaModelValueAccessor.GetUserValue(item, type.Name);
 
                 if (value != null)
                 {
@@ -105,24 +106,24 @@ namespace Lithnet.Okta.ManagementAgent
             return change;
         }
 
-        protected override Task<List<AnchorAttribute>> GetAnchorAttributesAsync(IUser item)
+        protected override Task<List<AnchorAttribute>> GetAnchorAttributesAsync(User item)
         {
             return Task.FromResult(new List<AnchorAttribute> { AnchorAttribute.Create("id", item.Id) });
         }
 
-        protected override Task<string> GetDNAsync(IUser item)
+        protected override Task<string> GetDNAsync(User item)
         {
             return Task.FromResult(item.Id);
         }
 
-        protected override Task<ObjectModificationType> GetObjectModificationTypeAsync(IUser item)
+        protected override Task<ObjectModificationType> GetObjectModificationTypeAsync(User item)
         {
             return Task.FromResult(this.GetObjectModificationType(item));
         }
 
-        protected override IAsyncEnumerable<IUser> GetObjectsAsync(string watermark, CancellationToken cancellationToken)
+        protected override IAsyncEnumerable<User> GetObjectsAsync(string watermark, CancellationToken cancellationToken)
         {
-            IAsyncEnumerable<IUser> users;
+            IAsyncEnumerable<User> users;
 
             this.initialWatermarkValue = watermark;
 
@@ -140,7 +141,7 @@ namespace Lithnet.Okta.ManagementAgent
                     filter += " and(status eq \"LOCKED_OUT\" or status eq \"RECOVERY\" or status eq \"STAGED\" or status eq \"PROVISIONED\" or status eq \"ACTIVE\" or status eq \"PASSWORD_EXPIRED\" or status eq \"DEPROVISIONED\" or status eq \"SUSPENDED\")";
                 }
 
-                users = this.client.Users.ListUsers(null, null, this.maConfig.UserListPageSize, filter);
+                users = this.userApi.ListUsers(filter: filter, limit: this.maConfig.UserListPageSize, cancellationToken: cancellationToken);
             }
             else
             {
@@ -151,31 +152,28 @@ namespace Lithnet.Okta.ManagementAgent
                     filter = "(status eq \"LOCKED_OUT\" or status eq \"RECOVERY\" or status eq \"STAGED\" or status eq \"PROVISIONED\" or status eq \"ACTIVE\" or status eq \"PASSWORD_EXPIRED\" or status eq \"DEPROVISIONED\" or status eq \"SUSPENDED\")";
                 }
 
-                users = this.client.Users.ListUsers(null, null, this.maConfig.UserListPageSize, filter);
+                users = this.userApi.ListUsers(filter: filter, limit: this.maConfig.UserListPageSize, cancellationToken: cancellationToken);
             }
 
             return users;
         }
 
-        protected override Task PrepareObjectForImportAsync(IUser item, CancellationToken cancellationToken)
+        protected override Task PrepareObjectForImportAsync(User item, CancellationToken cancellationToken)
         {
-            if (item.LastUpdated.HasValue)
-            {
-                InterlockedHelpers.InterlockedMax(ref this.userHighestTicks, item.LastUpdated.Value.Ticks);
-            }
+            InterlockedHelpers.InterlockedMax(ref this.userHighestTicks, item.LastUpdated.UtcDateTime.Ticks);
 
             return Task.CompletedTask;
         }
 
-        private ObjectModificationType GetObjectModificationType(IUser user)
+        private ObjectModificationType GetObjectModificationType(User user)
         {
             if (!this.ImportContext.InDelta)
             {
                 if (this.globalOptions.UserDeprovisioningAction != "Delete")
                 {
-                    if ((user.Status?.Value == UserStatus.Deprovisioned ||
-                         user.TransitioningToStatus?.Value == UserStatus.Deprovisioned) &&
-                        user.TransitioningToStatus?.Value != UserStatus.Provisioned)
+                    if ((GetStatusValue(user.Status) == "DEPROVISIONED" ||
+                         GetStatusValue(user.TransitioningToStatus) == "DEPROVISIONED") &&
+                        GetStatusValue(user.TransitioningToStatus) != "PROVISIONED")
                     {
                         this.logger.LogTrace($"Discarding {user.Id} as status is deprovisioned");
                         return ObjectModificationType.None;
@@ -187,15 +185,20 @@ namespace Lithnet.Okta.ManagementAgent
 
             if (this.globalOptions.UserDeprovisioningAction != "Delete")
             {
-                if ((user.Status?.Value == UserStatus.Deprovisioned ||
-                     user.TransitioningToStatus?.Value == UserStatus.Deprovisioned) &&
-                    user.TransitioningToStatus?.Value != UserStatus.Provisioned)
+                if ((GetStatusValue(user.Status) == "DEPROVISIONED" ||
+                     GetStatusValue(user.TransitioningToStatus) == "DEPROVISIONED") &&
+                    GetStatusValue(user.TransitioningToStatus) != "PROVISIONED")
                 {
                     return ObjectModificationType.Delete;
                 }
             }
 
             return ObjectModificationType.Replace;
+        }
+
+        private static string GetStatusValue(StringEnum status)
+        {
+            return status == null ? null : status.Value;
         }
 
         public override Task<string> GetOutboundWatermark(SchemaType type, CancellationToken cancellationToken)

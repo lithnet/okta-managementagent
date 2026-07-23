@@ -8,14 +8,15 @@ using Lithnet.Ecma2Framework;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.MetadirectoryServices;
-using Okta.Sdk;
+using Okta.Sdk.Api;
+using Okta.Sdk.Model;
 
 namespace Lithnet.Okta.ManagementAgent
 {
 
-    internal class GroupImportProvider : ProducerConsumerImportProvider<IGroup>
+    internal class GroupImportProvider : ProducerConsumerImportProvider<Group>
     {
-        private readonly IOktaClient client;
+        private readonly IGroupApi groupApi;
         private readonly ILogger<GroupImportProvider> logger;
         private readonly GlobalOptions globalOptions;
         private readonly OktaMAConfigSection maConfig;
@@ -25,7 +26,7 @@ namespace Lithnet.Okta.ManagementAgent
 
         public GroupImportProvider(OktaClientProvider oktaClientProvider, IOptions<GlobalOptions> globalOptions, IOptions<OktaMAConfigSection> maConfig, ILogger<GroupImportProvider> logger) : base(logger)
         {
-            this.client = oktaClientProvider.GetClient();
+            this.groupApi = oktaClientProvider.GetGroupApi();
             this.logger = logger;
             this.globalOptions = globalOptions.Value;
             this.maConfig = maConfig.Value;
@@ -37,22 +38,20 @@ namespace Lithnet.Okta.ManagementAgent
             return Task.FromResult(type.Name == "group");
         }
 
-        protected override Task<List<AnchorAttribute>> GetAnchorAttributesAsync(IGroup item)
+        protected override Task<List<AnchorAttribute>> GetAnchorAttributesAsync(Group item)
         {
             return Task.FromResult(new List<AnchorAttribute>() { AnchorAttribute.Create("id", item.Id) });
         }
 
-        protected override async Task<AttributeChange> CreateAttributeChangeAsync(SchemaAttribute type, ObjectModificationType modificationType, IGroup item, CancellationToken cancellationToken)
+        protected override async Task<AttributeChange> CreateAttributeChangeAsync(SchemaAttribute type, ObjectModificationType modificationType, Group item, CancellationToken cancellationToken)
         {
             if (type.Name == "member")
             {
                 IList<object> members = new List<object>();
 
-                var items = this.client.GetCollection<User>($"/api/v1/groups/{item.Id}/skinny_users");
-
-                await foreach (var u in items.WithCancellation(cancellationToken))
+                await foreach (User user in this.groupApi.ListGroupUsers(item.Id, cancellationToken: cancellationToken).WithCancellation(cancellationToken))
                 {
-                    members.Add(u.Id);
+                    members.Add(user.Id);
                 }
 
                 if (modificationType == ObjectModificationType.Update)
@@ -73,9 +72,7 @@ namespace Lithnet.Okta.ManagementAgent
             }
             else
             {
-                Resource profile = item.GetProperty<Resource>("profile");
-
-                object value = item.GetProperty<object>(type.Name) ?? profile.GetProperty<object>(type.Name);
+                object value = OktaModelValueAccessor.GetGroupValue(item, type.Name);
 
                 if (modificationType == ObjectModificationType.Update)
                 {
@@ -100,12 +97,12 @@ namespace Lithnet.Okta.ManagementAgent
             return null;
         }
 
-        protected override Task<string> GetDNAsync(IGroup item)
+        protected override Task<string> GetDNAsync(Group item)
         {
             return Task.FromResult(item.Id);
         }
 
-        protected override IAsyncEnumerable<IGroup> GetObjectsAsync(string watermark, CancellationToken cancellationToken)
+        protected override IAsyncEnumerable<Group> GetObjectsAsync(string watermark, CancellationToken cancellationToken)
         {
             if (watermark != null)
             {
@@ -145,25 +142,19 @@ namespace Lithnet.Okta.ManagementAgent
                 filter = $"({filter}) AND (lastUpdated gt \"{this.inboundWatermark.LastUpdated.ToSmartString()}Z\" or lastMembershipUpdated gt \"{this.inboundWatermark.LastMembershipUpdated.ToSmartString()}Z\")";
             }
 
-            return this.client.Groups.ListGroups(null, filter, null, this.maConfig.GroupListPageSize, null, null);
+            int? pageSize = this.maConfig.GroupListPageSize > 0 ? this.maConfig.GroupListPageSize : null;
+            return this.groupApi.ListGroups(filter: filter, limit: pageSize, cancellationToken: cancellationToken);
         }
 
-        protected override Task<ObjectModificationType> GetObjectModificationTypeAsync(IGroup item)
+        protected override Task<ObjectModificationType> GetObjectModificationTypeAsync(Group item)
         {
             return Task.FromResult(this.GetObjectModificationType(item));
         }
 
-        protected override Task PrepareObjectForImportAsync(IGroup item, CancellationToken cancellationToken)
+        protected override Task PrepareObjectForImportAsync(Group item, CancellationToken cancellationToken)
         {
-            if (item.LastUpdated.HasValue)
-            {
-                InterlockedHelpers.InterlockedMax(ref this.groupUpdateHighestTicks, item.LastUpdated.Value.Ticks);
-            }
-
-            if (item.LastMembershipUpdated.HasValue)
-            {
-                InterlockedHelpers.InterlockedMax(ref this.groupMemberUpdateHighestTicks, item.LastMembershipUpdated.Value.Ticks);
-            }
+            InterlockedHelpers.InterlockedMax(ref this.groupUpdateHighestTicks, item.LastUpdated.UtcDateTime.Ticks);
+            InterlockedHelpers.InterlockedMax(ref this.groupMemberUpdateHighestTicks, item.LastMembershipUpdated.UtcDateTime.Ticks);
 
             return Task.CompletedTask;
         }
@@ -179,14 +170,14 @@ namespace Lithnet.Okta.ManagementAgent
             return Task.FromResult(JsonSerializer.Serialize(g));
         }
 
-        private ObjectModificationType GetObjectModificationType(IGroup group)
+        private ObjectModificationType GetObjectModificationType(Group group)
         {
             if (!this.ImportContext.InDelta)
             {
                 return ObjectModificationType.Add;
             }
 
-            if (group.Created > this.inboundWatermark.LastUpdated)
+            if (group.Created.UtcDateTime > this.inboundWatermark.LastUpdated.Value)
             {
                 return ObjectModificationType.Add;
             }
