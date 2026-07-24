@@ -16,21 +16,25 @@ namespace Lithnet.Okta.ManagementAgent.Tests
     public class OktaLiveOAuthTests
     {
         [TestMethod]
-        public async Task RawPrivateJwkSupportsConcurrentManagementApiReads()
+        public async Task RawPrivateJwksSupportConcurrentManagementApiReads()
         {
             string orgUrl = GetRequiredEnvironmentVariable("OKTA_TEST_ORG_URL");
             string clientId = GetRequiredEnvironmentVariable("OKTA_TEST_OAUTH_CLIENT_ID");
-            string privateJwkFile = GetRequiredEnvironmentVariable("OKTA_TEST_PRIVATE_JWK_FILE");
-            ConnectivityOptions connectivity = new ConnectivityOptions
-            {
-                AuthenticationMethod = OktaAuthenticationMethods.OAuthPrivateJsonWebKey,
-                TenantUrl = orgUrl,
-                OAuthClientId = clientId,
-                PrivateJsonWebKeyFile = privateJwkFile,
-                HttpClientTimeout = 120,
-            };
+            string privateJwkFiles = GetRequiredEnvironmentVariable("OKTA_TEST_PRIVATE_JWK_FILES");
 
-            await AssertConcurrentManagementApiReads(CreateClientProvider(connectivity));
+            foreach (string privateJwkFile in privateJwkFiles.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                ConnectivityOptions connectivity = new ConnectivityOptions
+                {
+                    AuthenticationMethod = OktaAuthenticationMethods.OAuthPrivateJsonWebKey,
+                    TenantUrl = orgUrl,
+                    OAuthClientId = clientId,
+                    PrivateJsonWebKeyFile = privateJwkFile.Trim(),
+                    HttpClientTimeout = 120,
+                };
+
+                await AssertConcurrentManagementApiReads(CreateClientProvider(connectivity));
+            }
         }
 
         [TestMethod]
