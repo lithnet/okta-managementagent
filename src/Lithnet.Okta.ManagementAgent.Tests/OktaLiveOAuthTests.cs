@@ -105,7 +105,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
 
             if (string.IsNullOrWhiteSpace(value))
             {
-                Assert.Inconclusive($"Set {name} to run the live Okta OAuth test.");
+                throw new InvalidOperationException($"Required live-test configuration '{name}' is missing. Configure it or explicitly exclude the LiveIntegration test category.");
             }
 
             return value;

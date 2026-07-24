@@ -177,7 +177,10 @@ namespace Lithnet.Okta.ManagementAgent
                     this.tokenRequest = null;
                 }
 
-                this.logger.LogInformation("Obtained an OAuth {TokenType} access token; cached until {UsableUntilUtc}", response.TokenType, usableUntilUtc);
+                this.logger.LogInformation(
+                    "Obtained an OAuth {TokenType} access token; cached until {UsableUntilLocal:yyyy-MM-dd HH:mm:ss zzz} local time",
+                    response.TokenType,
+                    usableUntilUtc.ToLocalTime());
                 requestCompletion.TrySetResult(response);
             }
             catch (OperationCanceledException) when (this.lifetimeToken.IsCancellationRequested)

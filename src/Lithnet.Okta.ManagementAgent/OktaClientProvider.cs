@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Net;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -17,6 +16,7 @@ namespace Lithnet.Okta.ManagementAgent
         private readonly ConnectivityOptions connectivityOptions;
         private readonly OktaMAConfigSection maConfig;
         private bool disposed;
+        private HttpMessageHandler httpMessageHandler;
         private OktaOAuthTokenProvider oAuthTokenProvider;
         private IUserApi userApi;
         private IGroupApi groupApi;
@@ -93,8 +93,17 @@ namespace Lithnet.Okta.ManagementAgent
                 }
 
                 this.disposed = true;
-                this.oAuthTokenProvider?.Dispose();
-                this.oAuthTokenProvider = null;
+
+                try
+                {
+                    this.oAuthTokenProvider?.Dispose();
+                }
+                finally
+                {
+                    this.oAuthTokenProvider = null;
+                    this.httpMessageHandler?.Dispose();
+                    this.httpMessageHandler = null;
+                }
             }
         }
 
@@ -130,61 +139,60 @@ namespace Lithnet.Okta.ManagementAgent
                 ConnectionTimeout = GetConnectionTimeoutMilliseconds(this.connectivityOptions.HttpClientTimeout),
                 MaxRetries = 8,
             };
-            WebProxy webProxy = this.CreateWebProxy();
-            HttpMessageHandler httpMessageHandler = this.CreateHttpMessageHandler(webProxy);
-
-            IOAuthTokenProvider selectedOAuthTokenProvider = null;
+            HttpMessageHandler createdHttpMessageHandler = OktaHttpMessageHandlerFactory.Create(this.maConfig, this.logger);
             OktaOAuthTokenProvider createdOAuthTokenProvider = null;
-
-            if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.ApiToken)
-            {
-                if (string.IsNullOrWhiteSpace(this.connectivityOptions.ApiKey))
-                {
-                    throw new InvalidOperationException("An API key is required when API token authentication is selected.");
-                }
-
-                configuration.AuthorizationMode = AuthorizationMode.SSWS;
-                configuration.Token = this.connectivityOptions.ApiKey;
-                this.logger.LogInformation("Using Okta API token authentication");
-            }
-            else if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthPrivateJsonWebKey ||
-                     this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthX509Certificate)
-            {
-                Uri tokenEndpoint = CreateTokenEndpoint(this.connectivityOptions.TenantUrl);
-                IClientAssertionProvider assertionProvider = this.CreateAssertionProvider();
-                OktaClientAssertionJwtGenerator assertionJwtGenerator = new OktaClientAssertionJwtGenerator(assertionProvider, tokenEndpoint, this.connectivityOptions.OAuthClientId);
-
-                configuration.AuthorizationMode = AuthorizationMode.PrivateKey;
-                configuration.ClientId = this.connectivityOptions.OAuthClientId;
-                configuration.Scopes = new HashSet<string>(OktaOAuthScopes.Requested, StringComparer.Ordinal);
-                configuration.PrivateKey = assertionProvider.GetPublicJsonWebKeyConfiguration();
-                ValidatePublicSignerDescriptor(configuration.PrivateKey);
-
-                OktaApiClientOptions tokenClientOptions = new OktaApiClientOptions(configuration, NullOAuthTokenProvider.Instance, webProxy, httpMessageHandler);
-                ApiClient tokenClient = new ApiClient(tokenClientOptions);
-                OktaDpopProofJwtGenerator dpopProofJwtGenerator = new OktaDpopProofJwtGenerator(configuration);
-
-                try
-                {
-                    OAuthApi oAuthApi = new OAuthApi(tokenClient, configuration, assertionJwtGenerator, dpopProofJwtGenerator);
-                    createdOAuthTokenProvider = new OktaOAuthTokenProvider(configuration, oAuthApi, dpopProofJwtGenerator, this.logger);
-                    dpopProofJwtGenerator = null;
-                }
-                finally
-                {
-                    dpopProofJwtGenerator?.Dispose();
-                }
-
-                selectedOAuthTokenProvider = createdOAuthTokenProvider;
-            }
-            else
-            {
-                throw new InvalidOperationException($"The authentication method '{this.connectivityOptions.AuthenticationMethod}' is not supported.");
-            }
 
             try
             {
-                OktaApiClientOptions clientOptions = new OktaApiClientOptions(configuration, selectedOAuthTokenProvider, webProxy, httpMessageHandler);
+                IOAuthTokenProvider selectedOAuthTokenProvider = null;
+
+                if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.ApiToken)
+                {
+                    if (string.IsNullOrWhiteSpace(this.connectivityOptions.ApiKey))
+                    {
+                        throw new InvalidOperationException("An API key is required when API token authentication is selected.");
+                    }
+
+                    configuration.AuthorizationMode = AuthorizationMode.SSWS;
+                    configuration.Token = this.connectivityOptions.ApiKey;
+                    this.logger.LogInformation("Using Okta API token authentication");
+                }
+                else if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthPrivateJsonWebKey ||
+                         this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthX509Certificate)
+                {
+                    Uri tokenEndpoint = CreateTokenEndpoint(this.connectivityOptions.TenantUrl);
+                    IClientAssertionProvider assertionProvider = this.CreateAssertionProvider();
+                    OktaClientAssertionJwtGenerator assertionJwtGenerator = new OktaClientAssertionJwtGenerator(assertionProvider, tokenEndpoint, this.connectivityOptions.OAuthClientId);
+
+                    configuration.AuthorizationMode = AuthorizationMode.PrivateKey;
+                    configuration.ClientId = this.connectivityOptions.OAuthClientId;
+                    configuration.Scopes = new HashSet<string>(OktaOAuthScopes.Requested, StringComparer.Ordinal);
+                    configuration.PrivateKey = assertionProvider.GetPublicJsonWebKeyConfiguration();
+                    ValidatePublicSignerDescriptor(configuration.PrivateKey);
+
+                    OktaApiClientOptions tokenClientOptions = new OktaApiClientOptions(configuration, NullOAuthTokenProvider.Instance, httpMessageHandler: createdHttpMessageHandler);
+                    ApiClient tokenClient = new ApiClient(tokenClientOptions);
+                    OktaDpopProofJwtGenerator dpopProofJwtGenerator = new OktaDpopProofJwtGenerator(configuration);
+
+                    try
+                    {
+                        OAuthApi oAuthApi = new OAuthApi(tokenClient, configuration, assertionJwtGenerator, dpopProofJwtGenerator);
+                        createdOAuthTokenProvider = new OktaOAuthTokenProvider(configuration, oAuthApi, dpopProofJwtGenerator, this.logger);
+                        dpopProofJwtGenerator = null;
+                    }
+                    finally
+                    {
+                        dpopProofJwtGenerator?.Dispose();
+                    }
+
+                    selectedOAuthTokenProvider = createdOAuthTokenProvider;
+                }
+                else
+                {
+                    throw new InvalidOperationException($"The authentication method '{this.connectivityOptions.AuthenticationMethod}' is not supported.");
+                }
+
+                OktaApiClientOptions clientOptions = new OktaApiClientOptions(configuration, selectedOAuthTokenProvider, httpMessageHandler: createdHttpMessageHandler);
                 IUserApi createdUserApi = new UserApi(clientOptions);
                 IGroupApi createdGroupApi = new GroupApi(clientOptions);
                 ISchemaApi createdSchemaApi = new SchemaApi(clientOptions);
@@ -199,10 +207,19 @@ namespace Lithnet.Okta.ManagementAgent
                 this.userFactorApi = createdUserFactorApi;
                 this.userCredApi = createdUserCredApi;
                 this.oAuthTokenProvider = createdOAuthTokenProvider;
+                this.httpMessageHandler = createdHttpMessageHandler;
             }
             catch
             {
-                createdOAuthTokenProvider?.Dispose();
+                try
+                {
+                    createdOAuthTokenProvider?.Dispose();
+                }
+                finally
+                {
+                    createdHttpMessageHandler.Dispose();
+                }
+
                 throw;
             }
         }
@@ -218,45 +235,6 @@ namespace Lithnet.Okta.ManagementAgent
             this.logger.LogInformation("Using OAuth private_key_jwt authentication with an X.509 certificate from CurrentUser\\My or LocalMachine\\My");
             ICertificateProvider certificateProvider = new WindowsCertificateProvider();
             return new X509CertificateClientAssertionProvider(certificateProvider, this.connectivityOptions.CertificateThumbprint);
-        }
-
-        private WebProxy CreateWebProxy()
-        {
-            if (string.IsNullOrWhiteSpace(this.maConfig.ProxyUrl))
-            {
-                return null;
-            }
-
-            if (!Uri.TryCreate(this.maConfig.ProxyUrl, UriKind.Absolute, out Uri proxyUri))
-            {
-                throw new InvalidOperationException("The configured proxy URL is not a valid absolute URI.");
-            }
-
-            this.logger.LogInformation("Using proxy {ProxyUrl}", proxyUri);
-            return new WebProxy(proxyUri);
-        }
-
-        private HttpMessageHandler CreateHttpMessageHandler(WebProxy webProxy)
-        {
-            if (!this.maConfig.HttpDebugEnabled)
-            {
-                return null;
-            }
-
-            this.logger.LogWarning("WARNING: HTTPS debugging enabled. Service certificate validation is disabled");
-            HttpClientHandler handler = new HttpClientHandler
-            {
-                AllowAutoRedirect = false,
-                ServerCertificateCustomValidationCallback = (httpRequestMessage, certificate, chain, policyErrors) => true,
-            };
-
-            if (webProxy != null)
-            {
-                handler.Proxy = webProxy;
-                handler.UseProxy = true;
-            }
-
-            return handler;
         }
 
         private static int GetConnectionTimeoutMilliseconds(int? timeoutSeconds)

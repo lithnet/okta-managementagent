@@ -22,13 +22,8 @@ namespace Lithnet.Okta.ManagementAgent.Tests
         [TestMethod]
         public async Task ApiTokenSchemaAndUserGroupLifecycleRoundTrip()
         {
-            string orgUrl = Environment.GetEnvironmentVariable("OKTA_TEST_ORG_URL");
-            string apiToken = Environment.GetEnvironmentVariable("OKTA_TEST_API_TOKEN");
-
-            if (string.IsNullOrWhiteSpace(orgUrl) || string.IsNullOrWhiteSpace(apiToken))
-            {
-                Assert.Inconclusive("Set OKTA_TEST_ORG_URL and OKTA_TEST_API_TOKEN to run the live Okta lifecycle test.");
-            }
+            string orgUrl = GetRequiredEnvironmentVariable("OKTA_TEST_ORG_URL");
+            string apiToken = GetRequiredEnvironmentVariable("OKTA_TEST_API_TOKEN");
 
             ConnectivityOptions connectivity = new ConnectivityOptions
             {
@@ -231,7 +226,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
 
             if (string.IsNullOrWhiteSpace(value))
             {
-                Assert.Inconclusive($"Set {name} to run the live Okta OAuth lifecycle test.");
+                throw new InvalidOperationException($"Required live-test configuration '{name}' is missing. Configure it or explicitly exclude the LiveIntegration test category.");
             }
 
             return value;
