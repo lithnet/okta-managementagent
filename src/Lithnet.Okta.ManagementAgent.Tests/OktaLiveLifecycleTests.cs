@@ -148,13 +148,13 @@ namespace Lithnet.Okta.ManagementAgent.Tests
                 suspendUser.AttributeChanges.Add(CreateReplaceAttribute("suspended", AttributeType.Boolean, false, true));
                 CSEntryChangeResult suspendUserResult = await userExporter.PutCSEntryChangeAsync(suspendUser, CancellationToken.None);
                 Assert.AreEqual(MAExportError.Success, suspendUserResult.ErrorCode);
-                Assert.IsTrue(await WaitForUserStatus(userApi, userId, "SUSPENDED"));
+                Assert.IsTrue(await WaitForUserStatus(userApi, userId, UserStatus.SUSPENDED));
 
                 CSEntryChange unsuspendUser = CreateEntry("user", ObjectModificationType.Update, userId);
                 unsuspendUser.AttributeChanges.Add(CreateReplaceAttribute("suspended", AttributeType.Boolean, false, false));
                 CSEntryChangeResult unsuspendUserResult = await userExporter.PutCSEntryChangeAsync(unsuspendUser, CancellationToken.None);
                 Assert.AreEqual(MAExportError.Success, unsuspendUserResult.ErrorCode);
-                Assert.IsTrue(await WaitForUserStatus(userApi, userId, "ACTIVE"));
+                Assert.IsTrue(await WaitForUserStatus(userApi, userId, UserStatus.ACTIVE));
 
                 CSEntryChange updateUser = CreateEntry("user", ObjectModificationType.Update, userId);
                 updateUser.AttributeChanges.Add(CreateReplaceAttribute("firstName", AttributeType.String, false, "Updated"));
@@ -331,7 +331,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
             return false;
         }
 
-        private static async Task<bool> WaitForUserStatus(IUserApi userApi, string userId, string expectedStatus)
+        private static async Task<bool> WaitForUserStatus(IUserApi userApi, string userId, UserStatus expectedStatus)
         {
             DateTime deadline = DateTime.UtcNow.AddSeconds(15);
 
@@ -339,7 +339,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
             {
                 User user = await userApi.GetUserAsync(userId);
 
-                if (user.Status != null && string.Equals(user.Status.Value, expectedStatus, StringComparison.Ordinal))
+                if (user.Status == expectedStatus)
                 {
                     return true;
                 }
@@ -493,7 +493,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
             {
                 User user = await userApi.GetUserAsync(userId);
 
-                if (user.Status == null || !string.Equals(user.Status.Value, "DEPROVISIONED", StringComparison.Ordinal))
+                if (user.Status != UserStatus.DEPROVISIONED)
                 {
                     await lifecycleApi.DeactivateUserAsync(userId);
                 }

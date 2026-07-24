@@ -46,7 +46,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
                 Assert.AreEqual("access-token", response.AccessToken);
                 Assert.AreEqual("/oauth2/v1/token", asynchronousClient.LastPath);
                 Assert.AreEqual("client_credentials", request.FormParameters["grant_type"]);
-                Assert.AreEqual("okta.users.manage okta.groups.manage okta.schemas.read", request.FormParameters["scope"]);
+                Assert.AreEqual("okta.users.read okta.users.manage okta.groups.read okta.groups.manage okta.schemas.read", request.FormParameters["scope"]);
                 Assert.AreEqual("urn:ietf:params:oauth:client-assertion-type:jwt-bearer", request.FormParameters["client_assertion_type"]);
                 Assert.AreEqual("signed-assertion", request.FormParameters["client_assertion"]);
                 Assert.IsTrue(request.HeaderParameters.ContainsKey("DPoP"));
@@ -255,7 +255,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
                 AuthorizationMode = AuthorizationMode.PrivateKey,
                 ClientId = "client-id",
                 PrivateKey = new CountingClientAssertionProvider().GetPublicJsonWebKeyConfiguration(),
-                Scopes = new HashSet<string>(new string[] { "okta.users.manage", "okta.groups.manage", "okta.schemas.read" }, StringComparer.Ordinal),
+                Scopes = new HashSet<string>(OktaOAuthScopes.Requested, StringComparer.Ordinal),
             };
         }
 

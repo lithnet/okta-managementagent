@@ -120,15 +120,15 @@ namespace Lithnet.Okta.ManagementAgent
 
             if (this.globalOptions.IncludeBuiltInGroups)
             {
-                filterConditions.Add("(type eq \"BUILT_IN\")");
+                filterConditions.Add($"(type eq \"{GroupType.BUILTIN.Value}\")");
             }
 
             if (this.globalOptions.IncludeAppGroups)
             {
-                filterConditions.Add("(type eq \"APP_GROUP\")");
+                filterConditions.Add($"(type eq \"{GroupType.APPGROUP.Value}\")");
             }
 
-            filterConditions.Add("(type eq \"OKTA_GROUP\")");
+            filterConditions.Add($"(type eq \"{GroupType.OKTAGROUP.Value}\")");
 
             string filter = string.Join(" OR ", filterConditions);
 

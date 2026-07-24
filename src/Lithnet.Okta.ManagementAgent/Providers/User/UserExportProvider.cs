@@ -65,7 +65,7 @@ namespace Lithnet.Okta.ManagementAgent
         {
             User user = await this.userApi.GetUserAsync(csentry.DN, cancellationToken: token);
 
-            if (user.Status == null || !string.Equals(user.Status.Value, "DEPROVISIONED", StringComparison.Ordinal))
+            if (user.Status != UserStatus.DEPROVISIONED)
             {
                 await this.userLifecycleApi.DeactivateUserAsync(csentry.DN, cancellationToken: token);
             }
@@ -190,12 +190,12 @@ namespace Lithnet.Okta.ManagementAgent
                         suspend = change.GetValueAdd<bool>();
                     }
 
-                    if (user.Status != null && string.Equals(user.Status.Value, "ACTIVE", StringComparison.Ordinal) && suspend)
+                    if (user.Status == UserStatus.ACTIVE && suspend)
                     {
                         this.logger.LogInformation($"Suspending user {csentry.DN}");
                         await this.userLifecycleApi.SuspendUserAsync(csentry.DN, token);
                     }
-                    else if (user.Status != null && string.Equals(user.Status.Value, "SUSPENDED", StringComparison.Ordinal) && !suspend)
+                    else if (user.Status == UserStatus.SUSPENDED && !suspend)
                     {
                         this.logger.LogInformation($"Unsuspending user {csentry.DN}");
                         await this.userLifecycleApi.UnsuspendUserAsync(csentry.DN, token);

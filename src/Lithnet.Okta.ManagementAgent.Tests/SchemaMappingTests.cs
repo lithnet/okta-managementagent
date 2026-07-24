@@ -13,8 +13,6 @@ namespace Lithnet.Okta.ManagementAgent.Tests
         [DataRow("READ_ONLY", AttributeOperation.ImportOnly)]
         [DataRow("WRITE_ONLY", AttributeOperation.ExportOnly)]
         [DataRow("IMMUTABLE", AttributeOperation.ImportOnly)]
-        [DataRow("READ", AttributeOperation.ImportOnly)]
-        [DataRow("WRITE", AttributeOperation.ExportOnly)]
         public void MutabilityMapsToExpectedOperation(string mutability, AttributeOperation expected)
         {
             Assert.AreEqual(expected, SchemaProvider.GetAttributeOperationFromMutability(mutability));
@@ -57,6 +55,56 @@ namespace Lithnet.Okta.ManagementAgent.Tests
 
             Assert.AreEqual(AttributeType.Reference, attribute.DataType);
             Assert.IsFalse(attribute.IsMultiValued);
+        }
+
+        [TestMethod]
+        public void ReadOnlyOAuthAccessConstrainsWritableAttributeToImportOnly()
+        {
+            JObject definition = JObject.Parse("{\"type\":\"string\",\"mutability\":\"READ_WRITE\"}");
+            SchemaAttribute attribute = SchemaProvider.CreateSchemaAttribute("department", definition, false);
+
+            Assert.IsNotNull(attribute);
+            Assert.AreEqual(AttributeOperation.ImportOnly, attribute.AllowedAttributeOperation);
+        }
+
+        [TestMethod]
+        public void ReadOnlyOAuthAccessOmitsWriteOnlyAttribute()
+        {
+            JObject definition = JObject.Parse("{\"type\":\"string\",\"mutability\":\"WRITE_ONLY\"}");
+            SchemaAttribute attribute = SchemaProvider.CreateSchemaAttribute("writeOnlyAttribute", definition, false);
+
+            Assert.IsNull(attribute);
+        }
+
+        [TestMethod]
+        public void ReadOnlyUserSchemaDoesNotAdvertiseExports()
+        {
+            SchemaType user = SchemaProvider.CreateBaseUserSchemaType(false);
+
+            foreach (SchemaAttribute attribute in user.Attributes)
+            {
+                Assert.AreEqual(AttributeOperation.ImportOnly, attribute.AllowedAttributeOperation, attribute.Name);
+            }
+        }
+
+        [TestMethod]
+        public void ReadOnlyGroupSchemaDoesNotAdvertiseExports()
+        {
+            SchemaType group = SchemaProvider.GetSchemaTypeGroup(false);
+
+            foreach (SchemaAttribute attribute in group.Attributes)
+            {
+                Assert.AreEqual(AttributeOperation.ImportOnly, attribute.AllowedAttributeOperation, attribute.Name);
+            }
+        }
+
+        [TestMethod]
+        public void WritableUserSchemaKeepsStatusImportOnly()
+        {
+            SchemaType user = SchemaProvider.CreateBaseUserSchemaType(true);
+
+            Assert.AreEqual(AttributeOperation.ImportOnly, user.Attributes["status"].AllowedAttributeOperation);
+            Assert.AreEqual(AttributeOperation.ImportExport, user.Attributes["suspended"].AllowedAttributeOperation);
         }
 
         [TestMethod]

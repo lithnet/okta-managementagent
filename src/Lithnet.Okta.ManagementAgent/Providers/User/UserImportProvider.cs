@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Lithnet.Ecma2Framework;
@@ -14,6 +15,7 @@ namespace Lithnet.Okta.ManagementAgent
 {
     internal class UserImportProvider : ProducerConsumerImportProvider<User>
     {
+        private static readonly string SupportedUserStatusFilter = CreateSupportedUserStatusFilter();
         private readonly IUserApi userApi;
         private readonly IUserFactorApi userFactorApi;
         private readonly GlobalOptions globalOptions;
@@ -51,7 +53,7 @@ namespace Lithnet.Okta.ManagementAgent
             }
             else if (type.Name == "suspended")
             {
-                change = AttributeChange.CreateAttributeAdd(type.Name, item.Status != null && string.Equals(item.Status.Value, "SUSPENDED", StringComparison.Ordinal));
+                change = AttributeChange.CreateAttributeAdd(type.Name, item.Status == UserStatus.SUSPENDED);
             }
             else if (type.Name == "enrolledFactors")
             {
@@ -138,7 +140,7 @@ namespace Lithnet.Okta.ManagementAgent
 
                 if (this.globalOptions.UserDeprovisioningAction == "Delete")
                 {
-                    filter += " and(status eq \"LOCKED_OUT\" or status eq \"RECOVERY\" or status eq \"STAGED\" or status eq \"PROVISIONED\" or status eq \"ACTIVE\" or status eq \"PASSWORD_EXPIRED\" or status eq \"DEPROVISIONED\" or status eq \"SUSPENDED\")";
+                    filter += $" and{SupportedUserStatusFilter}";
                 }
 
                 users = this.userApi.ListUsers(filter: filter, limit: this.maConfig.UserListPageSize, cancellationToken: cancellationToken);
@@ -149,7 +151,7 @@ namespace Lithnet.Okta.ManagementAgent
 
                 if (this.globalOptions.UserDeprovisioningAction == "Delete")
                 {
-                    filter = "(status eq \"LOCKED_OUT\" or status eq \"RECOVERY\" or status eq \"STAGED\" or status eq \"PROVISIONED\" or status eq \"ACTIVE\" or status eq \"PASSWORD_EXPIRED\" or status eq \"DEPROVISIONED\" or status eq \"SUSPENDED\")";
+                    filter = SupportedUserStatusFilter;
                 }
 
                 users = this.userApi.ListUsers(filter: filter, limit: this.maConfig.UserListPageSize, cancellationToken: cancellationToken);
@@ -171,9 +173,9 @@ namespace Lithnet.Okta.ManagementAgent
             {
                 if (this.globalOptions.UserDeprovisioningAction != "Delete")
                 {
-                    if ((GetStatusValue(user.Status) == "DEPROVISIONED" ||
-                         GetStatusValue(user.TransitioningToStatus) == "DEPROVISIONED") &&
-                        GetStatusValue(user.TransitioningToStatus) != "PROVISIONED")
+                    if ((user.Status == UserStatus.DEPROVISIONED ||
+                         user.TransitioningToStatus == User.TransitioningToStatusEnum.DEPROVISIONED) &&
+                        user.TransitioningToStatus != User.TransitioningToStatusEnum.PROVISIONED)
                     {
                         this.logger.LogTrace($"Discarding {user.Id} as status is deprovisioned");
                         return ObjectModificationType.None;
@@ -185,9 +187,9 @@ namespace Lithnet.Okta.ManagementAgent
 
             if (this.globalOptions.UserDeprovisioningAction != "Delete")
             {
-                if ((GetStatusValue(user.Status) == "DEPROVISIONED" ||
-                     GetStatusValue(user.TransitioningToStatus) == "DEPROVISIONED") &&
-                    GetStatusValue(user.TransitioningToStatus) != "PROVISIONED")
+                if ((user.Status == UserStatus.DEPROVISIONED ||
+                     user.TransitioningToStatus == User.TransitioningToStatusEnum.DEPROVISIONED) &&
+                    user.TransitioningToStatus != User.TransitioningToStatusEnum.PROVISIONED)
                 {
                     return ObjectModificationType.Delete;
                 }
@@ -196,9 +198,21 @@ namespace Lithnet.Okta.ManagementAgent
             return ObjectModificationType.Replace;
         }
 
-        private static string GetStatusValue(StringEnum status)
+        private static string CreateSupportedUserStatusFilter()
         {
-            return status == null ? null : status.Value;
+            UserStatus[] statuses = new UserStatus[]
+            {
+                UserStatus.LOCKEDOUT,
+                UserStatus.RECOVERY,
+                UserStatus.STAGED,
+                UserStatus.PROVISIONED,
+                UserStatus.ACTIVE,
+                UserStatus.PASSWORDEXPIRED,
+                UserStatus.DEPROVISIONED,
+                UserStatus.SUSPENDED,
+            };
+
+            return $"({string.Join(" or ", statuses.Select(status => $"status eq \"{status.Value}\""))})";
         }
 
         public override Task<string> GetOutboundWatermark(SchemaType type, CancellationToken cancellationToken)

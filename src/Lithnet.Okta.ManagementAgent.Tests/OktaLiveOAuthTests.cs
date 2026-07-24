@@ -69,7 +69,7 @@ namespace Lithnet.Okta.ManagementAgent.Tests
                 AuthorizationMode = AuthorizationMode.PrivateKey,
                 ClientId = clientId,
                 PrivateKey = assertionProvider.GetPublicJsonWebKeyConfiguration(),
-                Scopes = new HashSet<string>(OktaOAuthScopes.ManagementAgent, StringComparer.Ordinal),
+                Scopes = new HashSet<string>(OktaOAuthScopes.Requested, StringComparer.Ordinal),
             };
             ApiClient tokenClient = new ApiClient(new OktaApiClientOptions(configuration, NullOAuthTokenProvider.Instance));
             OktaClientAssertionJwtGenerator assertionGenerator = new OktaClientAssertionJwtGenerator(assertionProvider, tokenEndpoint, clientId);

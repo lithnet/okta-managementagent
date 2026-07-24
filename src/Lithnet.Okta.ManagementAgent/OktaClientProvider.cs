@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Okta.Sdk.Api;
@@ -65,6 +66,21 @@ namespace Lithnet.Okta.ManagementAgent
         {
             this.EnsureInitialized();
             return this.userCredApi;
+        }
+
+        public async Task<OktaSchemaCapabilities> GetSchemaCapabilitiesAsync()
+        {
+            this.EnsureInitialized();
+
+            if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.ApiToken)
+            {
+                return OktaSchemaCapabilities.CreateForApiToken();
+            }
+
+            OAuthTokenResponse token = await this.oAuthTokenProvider.GetAccessTokenResponseAsync().ConfigureAwait(false);
+            IReadOnlyCollection<string> grantedScopes = OktaOAuthScopes.GetGrantedScopes(token.Scope);
+            this.logger.LogInformation("OAuth scopes available during schema discovery: {GrantedScopes}", string.Join(" ", grantedScopes));
+            return OktaSchemaCapabilities.CreateForOAuth(grantedScopes);
         }
 
         public void Dispose()
@@ -140,7 +156,7 @@ namespace Lithnet.Okta.ManagementAgent
 
                 configuration.AuthorizationMode = AuthorizationMode.PrivateKey;
                 configuration.ClientId = this.connectivityOptions.OAuthClientId;
-                configuration.Scopes = new HashSet<string>(OktaOAuthScopes.ManagementAgent, StringComparer.Ordinal);
+                configuration.Scopes = new HashSet<string>(OktaOAuthScopes.Requested, StringComparer.Ordinal);
                 configuration.PrivateKey = assertionProvider.GetPublicJsonWebKeyConfiguration();
                 ValidatePublicSignerDescriptor(configuration.PrivateKey);
 
