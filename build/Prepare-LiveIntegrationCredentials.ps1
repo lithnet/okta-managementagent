@@ -120,13 +120,13 @@ else
 
 if ($tpmPresent -eq $false)
 {
-    Write-Host '##[section]TPM coverage: the hosted agent reports no TPM, so the TPM-backed X.509 test is not applicable to this run'
+    Write-Host '##[section]TPM coverage: the test agent reports no TPM, so the TPM-backed X.509 test is not applicable to this run'
 }
 else
 {
     if ($tpmPresent -eq $true -and !$tpmReady)
     {
-        throw 'The hosted agent reports that a TPM is present but not ready'
+        throw 'The test agent reports that a TPM is present but not ready'
     }
 
     $subject = "CN=Lithnet Okta MA pipeline TPM test $buildId"
@@ -150,7 +150,7 @@ else
     {
         if ($tpmPresent -eq $true)
         {
-            throw [InvalidOperationException]::new('The hosted agent reports a ready TPM, but a platform-backed test key could not be created', $_.Exception)
+            throw [InvalidOperationException]::new('The test agent reports a ready TPM, but a platform-backed test key could not be created', $_.Exception)
         }
 
         Write-Host "##vso[task.logissue type=warning]TPM coverage is unavailable because $tpmQueryDescription and platform-key creation failed: $($_.Exception.Message)"

@@ -27,7 +27,6 @@ resources:
     ref: master
 
 variables:
-  - group: Okta MA live test credentials
   - name: buildConfiguration
     value: Release
   - name: build.version.major
@@ -53,6 +52,14 @@ variables:
   # the self-contained R2R net10 worker (flat) plus the net48 shim + Packaged-MA manifest in ecma2\.
   - name: workerPublishPath
     value: '$(Build.SourcesDirectory)/src/Lithnet.Okta.ManagementAgent/bin/Publish'
+  # The UnitTest1 Windows VMs are deallocated while idle. The shared release-tools
+  # templates start and stop VMs tagged for this environment in the test-host resource group.
+  - name: testEnvironment
+    value: UnitTest1
+  - name: testResourceGroup
+    value: rg-ams-testhosts
+  - name: testAzureSubscription
+    value: DevEnvironment
 
 stages:
 - stage: build
@@ -62,6 +69,94 @@ stages:
     displayName: Build, sign, package
     steps:
     - template: templates/checkout.yaml@release_tools
+
+    - task: UseDotNet@2
+      displayName: Install .NET 10 SDK
+      inputs:
+        packageType: sdk
+        version: '10.0.x'
+
+    - task: NuGetAuthenticate@1
+
+    # Publish the consumer library with the FolderProfile. This drives the framework's host/shim
+    # build: it produces the self-contained, ReadyToRun net10 worker (Ecma2Host.exe + closure)
+    # flat in bin\Publish, plus bin\Publish\ecma2\ (the net48 shim + the Packaged-MA manifest) -
+    # the exact folder the .aip harvests. Self-contained + R2R come from the consumer csproj's
+    # Ecma2WorkerSelfContained / Ecma2WorkerReadyToRun.
+    - task: DotNetCoreCLI@2
+      displayName: Publish worker, shim and manifest
+      inputs:
+        command: publish
+        publishWebProjects: false
+        projects: src/Lithnet.Okta.ManagementAgent/Lithnet.Okta.ManagementAgent.csproj
+        arguments: -c $(buildConfiguration) -p:PublishProfile=FolderProfile -p:Version=$(build.version) --output "$(workerPublishPath)"
+        zipAfterPublish: false
+        modifyOutputPath: false
+
+    - task: PublishSymbols@2
+      displayName: Publish symbols
+      inputs:
+        SearchPattern: '$(workerPublishPath)/**/*.pdb'
+        IndexSources: false
+        SymbolServerType: 'TeamServices'
+
+    # Sign the Lithnet-authored binaries before packaging: the MA + framework assemblies and the
+    # worker host exe (flat in bin\Publish), and the shim (in ecma2\). The .NET runtime and
+    # third-party assemblies in the worker closure are already signed by their publishers.
+    - template: templates/codesign.yaml@release_tools
+      parameters:
+        path:
+        - '$(workerPublishPath)/Lithnet*.dll'
+        - '$(workerPublishPath)/Ecma2Host.exe'
+        - '$(workerPublishPath)/Ecma2Host.dll'
+        - '$(workerPublishPath)/ecma2/Lithnet*.dll'
+        environment: $(signEnvironment)
+        azureSubscription: $(codeSigningSubscription)
+        description: $(product.description)
+
+    # Build + sign the MSI from the .aip. sign: true => Advanced Installer signs the MSI during
+    # the build.
+    - template: templates/build-advanced-installer-package.yaml@release_tools
+      parameters:
+        aipPath: '$(Build.SourcesDirectory)/src/Lithnet.Okta.ManagementAgent.Setup/Lithnet.Okta.ManagementAgent.Setup.aip'
+        aipPackageName: 'Lithnet.Okta.ManagementAgent.msi'
+        azureSubscription: $(codeSigningSubscription)
+        environment: $(signEnvironment)
+        outputFolder: '$(Build.ArtifactStagingDirectory)'
+        sign: true
+
+    - task: PublishPipelineArtifact@1
+      displayName: Publish installer artifact
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)'
+        artifact: installer
+
+- stage: start_test_vms
+  displayName: Start UnitTest1 VMs
+  dependsOn: build
+  jobs:
+  - template: templates/azure-vm-start.yaml@release_tools
+    parameters:
+      jobName: start_test_vms
+      deployEnvironment: $(testEnvironment)
+      distroType: win
+      resourceGroup: $(testResourceGroup)
+      azureSubscription: $(testAzureSubscription)
+      agentMode: pool
+      targetPoolName: $(testEnvironment)
+
+- stage: test
+  displayName: Run tests on UnitTest1
+  dependsOn: start_test_vms
+  variables:
+  - group: Okta MA live test credentials
+  jobs:
+  - job: test_job
+    displayName: Run Okta MA test suites
+    pool: UnitTest1
+    timeoutInMinutes: 120
+    steps:
+    - checkout: self
 
     - task: UseDotNet@2
       displayName: Install .NET 10 SDK
@@ -129,62 +224,24 @@ stages:
         OKTA_TEST_API_TOKEN: $(OKTA_TEST_API_TOKEN)
         OKTA_TEST_OAUTH_CLIENT_ID: $(OKTA_TEST_OAUTH_CLIENT_ID)
 
-    # Publish the consumer library with the FolderProfile. This drives the framework's host/shim
-    # build: it produces the self-contained, ReadyToRun net10 worker (Ecma2Host.exe + closure)
-    # flat in bin\Publish, plus bin\Publish\ecma2\ (the net48 shim + the Packaged-MA manifest) -
-    # the exact folder the .aip harvests. Self-contained + R2R come from the consumer csproj's
-    # Ecma2WorkerSelfContained / Ecma2WorkerReadyToRun.
-    - task: DotNetCoreCLI@2
-      displayName: Publish worker, shim and manifest
-      inputs:
-        command: publish
-        publishWebProjects: false
-        projects: src/Lithnet.Okta.ManagementAgent/Lithnet.Okta.ManagementAgent.csproj
-        arguments: -c $(buildConfiguration) -p:PublishProfile=FolderProfile -p:Version=$(build.version) --output "$(workerPublishPath)"
-        zipAfterPublish: false
-        modifyOutputPath: false
-
-    - task: PublishSymbols@2
-      displayName: Publish symbols
-      inputs:
-        SearchPattern: '$(workerPublishPath)/**/*.pdb'
-        IndexSources: false
-        SymbolServerType: 'TeamServices'
-
-    # Sign the Lithnet-authored binaries before packaging: the MA + framework assemblies and the
-    # worker host exe (flat in bin\Publish), and the shim (in ecma2\). The .NET runtime and
-    # third-party assemblies in the worker closure are already signed by their publishers.
-    - template: templates/codesign.yaml@release_tools
-      parameters:
-        path:
-        - '$(workerPublishPath)/Lithnet*.dll'
-        - '$(workerPublishPath)/Ecma2Host.exe'
-        - '$(workerPublishPath)/Ecma2Host.dll'
-        - '$(workerPublishPath)/ecma2/Lithnet*.dll'
-        environment: $(signEnvironment)
-        azureSubscription: $(codeSigningSubscription)
-        description: $(product.description)
-
-    # Build + sign the MSI from the .aip. sign: true => Advanced Installer signs the MSI during
-    # the build.
-    - template: templates/build-advanced-installer-package.yaml@release_tools
-      parameters:
-        aipPath: '$(Build.SourcesDirectory)/src/Lithnet.Okta.ManagementAgent.Setup/Lithnet.Okta.ManagementAgent.Setup.aip'
-        aipPackageName: 'Lithnet.Okta.ManagementAgent.msi'
-        azureSubscription: $(codeSigningSubscription)
-        environment: $(signEnvironment)
-        outputFolder: '$(Build.ArtifactStagingDirectory)'
-        sign: true
-
-    - task: PublishPipelineArtifact@1
-      displayName: Publish installer artifact
-      inputs:
-        targetPath: '$(Build.ArtifactStagingDirectory)'
-        artifact: installer
+- stage: stop_test_vms
+  displayName: Stop UnitTest1 VMs
+  dependsOn: test
+  condition: always()
+  jobs:
+  - template: templates/azure-vm-stop.yaml@release_tools
+    parameters:
+      jobName: stop_test_vms
+      deployEnvironment: $(testEnvironment)
+      distroType: win
+      resourceGroup: $(testResourceGroup)
+      azureSubscription: $(testAzureSubscription)
 
 - stage: publish_github
   displayName: Publish to GitHub
-  dependsOn: build
+  dependsOn:
+  - test
+  - stop_test_vms
   condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
   jobs:
   - deployment: publish_github_job
