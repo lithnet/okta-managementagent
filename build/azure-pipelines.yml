@@ -9,9 +9,9 @@
 #     shim, and the worker host exe) before packaging, so the MSI embeds signed payloads.
 #   * build-advanced-installer-package.yaml (sign: true) signs the MSI itself during the build.
 #
-# This product publishes only to GitHub releases. A master build first creates a pre-release
-# containing the signed MSI. A second deployment stage is bound to the approval-protected
-# Github environment and promotes that same release to a full release without rebuilding it.
+# This product publishes only to GitHub releases. Two deployment stages are bound to the
+# approval-protected Github environment. The first publishes the signed MSI as a pre-release;
+# the second promotes that same release to a full release without rebuilding it.
 #
 name: $(build.version.major).$(build.version.minor).$(build.version.revision)$(build.version.suffix)
 
@@ -245,29 +245,33 @@ stages:
   dependsOn: build
   condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
   jobs:
-  - job: publish_github_prerelease_job
+  - deployment: publish_github_prerelease_job
     displayName: Publish signed MSI as a GitHub pre-release
+    environment: Github
     pool:
       vmImage: windows-2022
-    steps:
-    - checkout: none
-    - download: current
-      artifact: installer
-    - task: GitHubRelease@1
-      displayName: Create GitHub pre-release v$(build.version)
-      inputs:
-        gitHubConnection: github.com_lithnet
-        repositoryName: '$(Build.Repository.Name)'
-        action: create
-        target: '$(Build.SourceVersion)'
-        tagSource: userSpecifiedTag
-        tag: v$(build.version)
-        title: v$(build.version)
-        assets: '$(Pipeline.Workspace)/installer/*.msi'
-        isPreRelease: true
-        addChangeLog: true
-        changeLogCompareToRelease: lastFullRelease
-        changeLogType: commitBased
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: none
+          - download: current
+            artifact: installer
+          - task: GitHubRelease@1
+            displayName: Create GitHub pre-release v$(build.version)
+            inputs:
+              gitHubConnection: github.com_lithnet
+              repositoryName: '$(Build.Repository.Name)'
+              action: create
+              target: '$(Build.SourceVersion)'
+              tagSource: userSpecifiedTag
+              tag: v$(build.version)
+              title: v$(build.version)
+              assets: '$(Pipeline.Workspace)/installer/*.msi'
+              isPreRelease: true
+              addChangeLog: true
+              changeLogCompareToRelease: lastFullRelease
+              changeLogType: commitBased
 
 - stage: promote_github_release
   displayName: Promote GitHub release
