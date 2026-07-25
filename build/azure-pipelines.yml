@@ -9,8 +9,9 @@
 #     shim, and the worker host exe) before packaging, so the MSI embeds signed payloads.
 #   * build-advanced-installer-package.yaml (sign: true) signs the MSI itself during the build.
 #
-# This product publishes ONLY to GitHub releases (release-tools has no GitHub-publish template),
-# so the signed MSI is published with the native GitHubRelease@1 task.
+# This product publishes only to GitHub releases. A master build first creates a pre-release
+# containing the signed MSI. A second deployment stage is bound to the approval-protected
+# Github environment and promotes that same release to a full release without rebuilding it.
 #
 name: $(build.version.major).$(build.version.minor).$(build.version.revision)$(build.version.suffix)
 
@@ -239,14 +240,43 @@ stages:
         targetPath: '$(Build.ArtifactStagingDirectory)'
         artifact: installer
 
-- stage: publish_github
-  displayName: Publish to GitHub
+- stage: publish_github_prerelease
+  displayName: Publish GitHub pre-release
   dependsOn: build
   condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
   jobs:
-  - deployment: publish_github_job
-    displayName: Publish signed MSI to GitHub releases
-    environment: GitHub
+  - job: publish_github_prerelease_job
+    displayName: Publish signed MSI as a GitHub pre-release
+    pool:
+      vmImage: windows-2022
+    steps:
+    - checkout: none
+    - download: current
+      artifact: installer
+    - task: GitHubRelease@1
+      displayName: Create GitHub pre-release v$(build.version)
+      inputs:
+        gitHubConnection: github.com_lithnet
+        repositoryName: '$(Build.Repository.Name)'
+        action: create
+        target: '$(Build.SourceVersion)'
+        tagSource: userSpecifiedTag
+        tag: v$(build.version)
+        title: v$(build.version)
+        assets: '$(Pipeline.Workspace)/installer/*.msi'
+        isPreRelease: true
+        addChangeLog: true
+        changeLogCompareToRelease: lastFullRelease
+        changeLogType: commitBased
+
+- stage: promote_github_release
+  displayName: Promote GitHub release
+  dependsOn: publish_github_prerelease
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+  jobs:
+  - deployment: promote_github_release_job
+    displayName: Promote pre-release to full release
+    environment: Github
     pool:
       vmImage: windows-2022
     strategy:
@@ -254,18 +284,62 @@ stages:
         deploy:
           steps:
           - checkout: none
-          - download: current
-            artifact: installer
+          - download: none
+          - task: PowerShell@2
+            displayName: Verify GitHub pre-release v$(build.version)
+            inputs:
+              targetType: inline
+              pwsh: true
+              script: |
+                $releaseUri = "https://api.github.com/repos/$(Build.Repository.Name)/releases/tags/v$(build.version)"
+                $headers = @{
+                  Accept = "application/vnd.github+json"
+                  "User-Agent" = "Lithnet-Release-Pipeline"
+                  "X-GitHub-Api-Version" = "2022-11-28"
+                }
+
+                try
+                {
+                  $release = Invoke-RestMethod -Uri $releaseUri -Headers $headers -Method Get
+                }
+                catch
+                {
+                  throw "GitHub pre-release v$(build.version) could not be retrieved. Promotion has stopped. $($_.Exception.Message)"
+                }
+
+                if ($release.draft)
+                {
+                  throw "GitHub release v$(build.version) is a draft. Promotion has stopped."
+                }
+
+                if (-not $release.prerelease)
+                {
+                  throw "GitHub release v$(build.version) is not a pre-release. Promotion has stopped."
+                }
+
+                if (-not [string]::Equals([string]$release.target_commitish, "$(Build.SourceVersion)", [System.StringComparison]::OrdinalIgnoreCase))
+                {
+                  throw "GitHub pre-release v$(build.version) targets commit '$($release.target_commitish)', not '$(Build.SourceVersion)'. Promotion has stopped."
+                }
+
+                $msiAssets = @($release.assets | Where-Object { $_.name -like "*.msi" })
+                if ($msiAssets.Count -eq 0)
+                {
+                  throw "GitHub pre-release v$(build.version) does not contain an MSI asset. Promotion has stopped."
+                }
+
+                Write-Host "Verified GitHub pre-release v$(build.version) at commit $(Build.SourceVersion) with $($msiAssets.Count) MSI asset(s)."
           - task: GitHubRelease@1
+            displayName: Promote GitHub release v$(build.version)
             inputs:
               gitHubConnection: github.com_lithnet
               repositoryName: '$(Build.Repository.Name)'
-              action: create
-              tagSource: userSpecifiedTag
+              action: edit
+              target: '$(Build.SourceVersion)'
               tag: v$(build.version)
-              title: v$(build.version)
-              assets: '$(Pipeline.Workspace)/installer/*.msi'
-              isPreRelease: true
-              addChangeLog: true
-              changeLogCompareToRelease: lastFullRelease
-              changeLogType: commitBased
+              isDraft: false
+              isPreRelease: false
+              makeLatest: true
+              addChangeLog: false
+              assets: ''
+              assetUploadMode: replace
