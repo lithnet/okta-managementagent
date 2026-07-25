@@ -62,78 +62,8 @@ variables:
     value: DevEnvironment
 
 stages:
-- stage: build
-  displayName: Build, sign and package
-  jobs:
-  - job: build_job
-    displayName: Build, sign, package
-    steps:
-    - template: templates/checkout.yaml@release_tools
-
-    - task: UseDotNet@2
-      displayName: Install .NET 10 SDK
-      inputs:
-        packageType: sdk
-        version: '10.0.x'
-
-    - task: NuGetAuthenticate@1
-
-    # Publish the consumer library with the FolderProfile. This drives the framework's host/shim
-    # build: it produces the self-contained, ReadyToRun net10 worker (Ecma2Host.exe + closure)
-    # flat in bin\Publish, plus bin\Publish\ecma2\ (the net48 shim + the Packaged-MA manifest) -
-    # the exact folder the .aip harvests. Self-contained + R2R come from the consumer csproj's
-    # Ecma2WorkerSelfContained / Ecma2WorkerReadyToRun.
-    - task: DotNetCoreCLI@2
-      displayName: Publish worker, shim and manifest
-      inputs:
-        command: publish
-        publishWebProjects: false
-        projects: src/Lithnet.Okta.ManagementAgent/Lithnet.Okta.ManagementAgent.csproj
-        arguments: -c $(buildConfiguration) -p:PublishProfile=FolderProfile -p:Version=$(build.version) --output "$(workerPublishPath)"
-        zipAfterPublish: false
-        modifyOutputPath: false
-
-    - task: PublishSymbols@2
-      displayName: Publish symbols
-      inputs:
-        SearchPattern: '$(workerPublishPath)/**/*.pdb'
-        IndexSources: false
-        SymbolServerType: 'TeamServices'
-
-    # Sign the Lithnet-authored binaries before packaging: the MA + framework assemblies and the
-    # worker host exe (flat in bin\Publish), and the shim (in ecma2\). The .NET runtime and
-    # third-party assemblies in the worker closure are already signed by their publishers.
-    - template: templates/codesign.yaml@release_tools
-      parameters:
-        path:
-        - '$(workerPublishPath)/Lithnet*.dll'
-        - '$(workerPublishPath)/Ecma2Host.exe'
-        - '$(workerPublishPath)/Ecma2Host.dll'
-        - '$(workerPublishPath)/ecma2/Lithnet*.dll'
-        environment: $(signEnvironment)
-        azureSubscription: $(codeSigningSubscription)
-        description: $(product.description)
-
-    # Build + sign the MSI from the .aip. sign: true => Advanced Installer signs the MSI during
-    # the build.
-    - template: templates/build-advanced-installer-package.yaml@release_tools
-      parameters:
-        aipPath: '$(Build.SourcesDirectory)/src/Lithnet.Okta.ManagementAgent.Setup/Lithnet.Okta.ManagementAgent.Setup.aip'
-        aipPackageName: 'Lithnet.Okta.ManagementAgent.msi'
-        azureSubscription: $(codeSigningSubscription)
-        environment: $(signEnvironment)
-        outputFolder: '$(Build.ArtifactStagingDirectory)'
-        sign: true
-
-    - task: PublishPipelineArtifact@1
-      displayName: Publish installer artifact
-      inputs:
-        targetPath: '$(Build.ArtifactStagingDirectory)'
-        artifact: installer
-
 - stage: start_test_vms
   displayName: Start UnitTest1 VMs
-  dependsOn: build
   jobs:
   - template: templates/azure-vm-start.yaml@release_tools
     parameters:
@@ -237,11 +167,81 @@ stages:
       resourceGroup: $(testResourceGroup)
       azureSubscription: $(testAzureSubscription)
 
-- stage: publish_github
-  displayName: Publish to GitHub
+- stage: build
+  displayName: Build, sign and package
   dependsOn:
   - test
   - stop_test_vms
+  jobs:
+  - job: build_job
+    displayName: Build, sign, package
+    steps:
+    - template: templates/checkout.yaml@release_tools
+
+    - task: UseDotNet@2
+      displayName: Install .NET 10 SDK
+      inputs:
+        packageType: sdk
+        version: '10.0.x'
+
+    - task: NuGetAuthenticate@1
+
+    # Publish the consumer library with the FolderProfile. This drives the framework's host/shim
+    # build: it produces the self-contained, ReadyToRun net10 worker (Ecma2Host.exe + closure)
+    # flat in bin\Publish, plus bin\Publish\ecma2\ (the net48 shim + the Packaged-MA manifest) -
+    # the exact folder the .aip harvests. Self-contained + R2R come from the consumer csproj's
+    # Ecma2WorkerSelfContained / Ecma2WorkerReadyToRun.
+    - task: DotNetCoreCLI@2
+      displayName: Publish worker, shim and manifest
+      inputs:
+        command: publish
+        publishWebProjects: false
+        projects: src/Lithnet.Okta.ManagementAgent/Lithnet.Okta.ManagementAgent.csproj
+        arguments: -c $(buildConfiguration) -p:PublishProfile=FolderProfile -p:Version=$(build.version) --output "$(workerPublishPath)"
+        zipAfterPublish: false
+        modifyOutputPath: false
+
+    - task: PublishSymbols@2
+      displayName: Publish symbols
+      inputs:
+        SearchPattern: '$(workerPublishPath)/**/*.pdb'
+        IndexSources: false
+        SymbolServerType: 'TeamServices'
+
+    # Sign the Lithnet-authored binaries before packaging: the MA + framework assemblies and the
+    # worker host exe (flat in bin\Publish), and the shim (in ecma2\). The .NET runtime and
+    # third-party assemblies in the worker closure are already signed by their publishers.
+    - template: templates/codesign.yaml@release_tools
+      parameters:
+        path:
+        - '$(workerPublishPath)/Lithnet*.dll'
+        - '$(workerPublishPath)/Ecma2Host.exe'
+        - '$(workerPublishPath)/Ecma2Host.dll'
+        - '$(workerPublishPath)/ecma2/Lithnet*.dll'
+        environment: $(signEnvironment)
+        azureSubscription: $(codeSigningSubscription)
+        description: $(product.description)
+
+    # Build + sign the MSI from the .aip. sign: true => Advanced Installer signs the MSI during
+    # the build.
+    - template: templates/build-advanced-installer-package.yaml@release_tools
+      parameters:
+        aipPath: '$(Build.SourcesDirectory)/src/Lithnet.Okta.ManagementAgent.Setup/Lithnet.Okta.ManagementAgent.Setup.aip'
+        aipPackageName: 'Lithnet.Okta.ManagementAgent.msi'
+        azureSubscription: $(codeSigningSubscription)
+        environment: $(signEnvironment)
+        outputFolder: '$(Build.ArtifactStagingDirectory)'
+        sign: true
+
+    - task: PublishPipelineArtifact@1
+      displayName: Publish installer artifact
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)'
+        artifact: installer
+
+- stage: publish_github
+  displayName: Publish to GitHub
+  dependsOn: build
   condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
   jobs:
   - deployment: publish_github_job
