@@ -1,5 +1,3 @@
-using System;
-
 namespace Lithnet.Okta.ManagementAgent
 {
     /// <summary>
@@ -21,10 +19,6 @@ namespace Lithnet.Okta.ManagementAgent
 
         public int UserListPageSize { get; set; } = 200;
 
-        public int UserImportConcurrency { get; set; } = Math.Min(Environment.ProcessorCount * 2, 8);
-
         public int GroupListPageSize { get; set; } = -1;
-
-        public int GroupImportConcurrency { get; set; } = Math.Min(Environment.ProcessorCount * 2, 8);
     }
 }

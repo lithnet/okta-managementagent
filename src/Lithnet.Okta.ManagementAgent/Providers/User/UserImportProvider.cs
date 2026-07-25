@@ -39,8 +39,6 @@ namespace Lithnet.Okta.ManagementAgent
         private long userHighestTicks = 0;
         private string initialWatermarkValue;
 
-        protected override int ImportConcurrency => Math.Max(1, this.maConfig.UserImportConcurrency);
-
         public UserImportProvider(OktaClientProvider clientProvider, IOptions<GlobalOptions> globalOptions, IOptions<OktaMAConfigSection> maConfig, ILogger<UserImportProvider> logger)
             : base(logger)
         {
@@ -270,8 +268,6 @@ namespace Lithnet.Okta.ManagementAgent
             this.consumerTimer = Stopwatch.StartNew();
             SchemaType userType = this.ImportContext.Types.Types["user"];
             int factorRequestsPerUser = 0;
-
-            this.logger.LogInformation("Processing users with a maximum concurrency of {ImportConcurrency}", this.ImportConcurrency);
 
             if (userType.Attributes.Any(attribute => attribute.Name == "enrolledFactors"))
             {

@@ -34,8 +34,6 @@ namespace Lithnet.Okta.ManagementAgent
         private long groupMemberUpdateHighestTicks = 0;
         private GroupWatermark inboundWatermark;
 
-        protected override int ImportConcurrency => Math.Max(1, this.maConfig.GroupImportConcurrency);
-
         public GroupImportProvider(OktaClientProvider oktaClientProvider, IOptions<GlobalOptions> globalOptions, IOptions<OktaMAConfigSection> maConfig, ILogger<GroupImportProvider> logger) : base(logger)
         {
             this.groupApi = oktaClientProvider.GetGroupApi();
@@ -242,8 +240,6 @@ namespace Lithnet.Okta.ManagementAgent
         {
             this.consumerTimer = Stopwatch.StartNew();
             SchemaType groupType = this.ImportContext.Types.Types["group"];
-
-            this.logger.LogInformation("Processing groups with a maximum concurrency of {ImportConcurrency}", this.ImportConcurrency);
 
             if (groupType.Attributes.Any(attribute => attribute.Name == "member"))
             {
