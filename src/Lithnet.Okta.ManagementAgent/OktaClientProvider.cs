@@ -1,95 +1,330 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Net.Http;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Okta.Sdk;
-using Okta.Sdk.Configuration;
-using Okta.Sdk.Internal;
+using Okta.Sdk.Api;
+using Okta.Sdk.Client;
 
 namespace Lithnet.Okta.ManagementAgent
 {
-    internal class OktaClientProvider
+    internal class OktaClientProvider : IDisposable
     {
+        private readonly object initializationLock = new object();
         private readonly ILogger<OktaClientProvider> logger;
         private readonly ConnectivityOptions connectivityOptions;
         private readonly OktaMAConfigSection maConfig;
-        private OktaClient client;
+        private bool disposed;
+        private HttpMessageHandler httpMessageHandler;
+        private OktaOAuthTokenProvider oAuthTokenProvider;
+        private IUserApi userApi;
+        private IGroupApi groupApi;
+        private ISchemaApi schemaApi;
+        private IUserLifecycleApi userLifecycleApi;
+        private IUserFactorApi userFactorApi;
+        private IUserCredApi userCredApi;
 
-        public OktaClientProvider(ILogger<OktaClientProvider> clientProvider, IOptions<ConnectivityOptions> connectivityOptions, IOptions<OktaMAConfigSection> maConfig)
+        public OktaClientProvider(ILogger<OktaClientProvider> logger, IOptions<ConnectivityOptions> connectivityOptions, IOptions<OktaMAConfigSection> maConfig)
         {
-            this.logger = clientProvider;
+            this.logger = logger;
             this.connectivityOptions = connectivityOptions.Value;
             this.maConfig = maConfig.Value;
         }
 
-        public OktaClient GetClient()
+        public IUserApi GetUserApi()
         {
-            if (this.client == null)
-            {
-                ProxyConfiguration proxyConfig = null;
+            this.EnsureInitialized();
+            return this.userApi;
+        }
 
-                if (!string.IsNullOrWhiteSpace(this.maConfig.ProxyUrl))
+        public IGroupApi GetGroupApi()
+        {
+            this.EnsureInitialized();
+            return this.groupApi;
+        }
+
+        public ISchemaApi GetSchemaApi()
+        {
+            this.EnsureInitialized();
+            return this.schemaApi;
+        }
+
+        public IUserLifecycleApi GetUserLifecycleApi()
+        {
+            this.EnsureInitialized();
+            return this.userLifecycleApi;
+        }
+
+        public IUserFactorApi GetUserFactorApi()
+        {
+            this.EnsureInitialized();
+            return this.userFactorApi;
+        }
+
+        public IUserCredApi GetUserCredApi()
+        {
+            this.EnsureInitialized();
+            return this.userCredApi;
+        }
+
+        public async Task<OktaSchemaCapabilities> GetSchemaCapabilitiesAsync()
+        {
+            this.EnsureInitialized();
+
+            if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.ApiToken)
+            {
+                return OktaSchemaCapabilities.CreateForApiToken();
+            }
+
+            OAuthTokenResponse token = await this.oAuthTokenProvider.GetAccessTokenResponseAsync().ConfigureAwait(false);
+            IReadOnlyCollection<string> grantedScopes = OktaOAuthScopes.GetGrantedScopes(token.Scope);
+            this.logger.LogInformation("OAuth scopes available during schema discovery: {GrantedScopes}", string.Join(" ", grantedScopes));
+            return OktaSchemaCapabilities.CreateForOAuth(grantedScopes);
+        }
+
+        public void Dispose()
+        {
+            lock (this.initializationLock)
+            {
+                if (this.disposed)
                 {
-                    proxyConfig = new ProxyConfiguration() { Host = this.maConfig.ProxyUrl };
-                    this.logger.LogInformation($"Using proxy host {proxyConfig.Host}");
+                    return;
                 }
 
-                this.logger.LogInformation($"Setting up connection to {this.connectivityOptions.TenantUrl}");
+                this.disposed = true;
 
-                NLog.Extensions.Logging.NLogLoggerProvider f = new NLog.Extensions.Logging.NLogLoggerProvider();
-                ILogger nlogger = f.CreateLogger("ext-logger");
-
-                OktaClientConfiguration oktaConfig = new OktaClientConfiguration
+                try
                 {
-                    OktaDomain = this.connectivityOptions.TenantUrl,
-                    Token = this.connectivityOptions.ApiKey,
-                    Proxy = proxyConfig,
-                    ConnectionTimeout = this.connectivityOptions.HttpClientTimeout,
-                    MaxRetries = 8,
-                };
-
-                HttpClient httpClient;
-
-                if (this.maConfig.HttpDebugEnabled)
+                    this.oAuthTokenProvider?.Dispose();
+                }
+                finally
                 {
-                    this.logger.LogWarning("WARNING: HTTPS Debugging enabled. Service certificate validation is disabled");
+                    this.oAuthTokenProvider = null;
+                    this.httpMessageHandler?.Dispose();
+                    this.httpMessageHandler = null;
+                }
+            }
+        }
 
-                    httpClient = this.CreateDebugHttpClient(nlogger, oktaConfig);
+        private void EnsureInitialized()
+        {
+            this.ThrowIfDisposed();
+
+            if (this.userApi != null)
+            {
+                return;
+            }
+
+            lock (this.initializationLock)
+            {
+                this.ThrowIfDisposed();
+
+                if (this.userApi != null)
+                {
+                    return;
+                }
+
+                this.InitializeClients();
+            }
+        }
+
+        private void InitializeClients()
+        {
+            this.logger.LogInformation("Setting up connection to {TenantUrl}", this.connectivityOptions.TenantUrl);
+
+            Configuration configuration = new Configuration
+            {
+                OktaDomain = this.connectivityOptions.TenantUrl,
+                ConnectionTimeout = GetConnectionTimeoutMilliseconds(this.connectivityOptions.HttpClientTimeout),
+                MaxRetries = 8,
+            };
+            HttpMessageHandler createdHttpMessageHandler = OktaHttpMessageHandlerFactory.Create(this.maConfig, this.logger);
+            OktaOAuthTokenProvider createdOAuthTokenProvider = null;
+
+            try
+            {
+                IOAuthTokenProvider selectedOAuthTokenProvider = null;
+
+                if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.ApiToken)
+                {
+                    if (string.IsNullOrWhiteSpace(this.connectivityOptions.ApiKey))
+                    {
+                        throw new InvalidOperationException("An API key is required when API token authentication is selected.");
+                    }
+
+                    configuration.AuthorizationMode = AuthorizationMode.SSWS;
+                    configuration.Token = this.connectivityOptions.ApiKey;
+                    this.logger.LogInformation("Using Okta API token authentication");
+                }
+                else if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthPrivateJsonWebKey ||
+                         this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthX509Certificate)
+                {
+                    Uri tokenEndpoint = CreateTokenEndpoint(this.connectivityOptions.TenantUrl);
+                    IClientAssertionProvider assertionProvider = this.CreateAssertionProvider();
+                    OktaClientAssertionJwtGenerator assertionJwtGenerator = new OktaClientAssertionJwtGenerator(assertionProvider, tokenEndpoint, this.connectivityOptions.OAuthClientId);
+
+                    configuration.AuthorizationMode = AuthorizationMode.PrivateKey;
+                    configuration.ClientId = this.connectivityOptions.OAuthClientId;
+                    configuration.Scopes = new HashSet<string>(OktaOAuthScopes.Requested, StringComparer.Ordinal);
+                    configuration.PrivateKey = assertionProvider.GetPublicJsonWebKeyConfiguration();
+                    ValidatePublicSignerDescriptor(configuration.PrivateKey);
+
+                    OktaApiClientOptions tokenClientOptions = new OktaApiClientOptions(configuration, NullOAuthTokenProvider.Instance, httpMessageHandler: createdHttpMessageHandler);
+                    ApiClient tokenClient = new ApiClient(tokenClientOptions);
+                    OktaDpopProofJwtGenerator dpopProofJwtGenerator = new OktaDpopProofJwtGenerator(configuration);
+
+                    try
+                    {
+                        OAuthApi oAuthApi = new OAuthApi(tokenClient, configuration, assertionJwtGenerator, dpopProofJwtGenerator);
+                        createdOAuthTokenProvider = new OktaOAuthTokenProvider(configuration, oAuthApi, dpopProofJwtGenerator, this.logger);
+                        dpopProofJwtGenerator = null;
+                    }
+                    finally
+                    {
+                        dpopProofJwtGenerator?.Dispose();
+                    }
+
+                    selectedOAuthTokenProvider = createdOAuthTokenProvider;
                 }
                 else
                 {
-                    httpClient = DefaultHttpClient.Create(oktaConfig.ConnectionTimeout, proxyConfig, nlogger);
+                    throw new InvalidOperationException($"The authentication method '{this.connectivityOptions.AuthenticationMethod}' is not supported.");
                 }
 
-                this.client = new OktaClient(oktaConfig, httpClient, nlogger, new DefaultRetryStrategy(oktaConfig.MaxRetries ?? 8, 0, 1));
-            }
+                OktaApiClientOptions clientOptions = new OktaApiClientOptions(configuration, selectedOAuthTokenProvider, httpMessageHandler: createdHttpMessageHandler);
+                IUserApi createdUserApi = new UserApi(clientOptions);
+                IGroupApi createdGroupApi = new GroupApi(clientOptions);
+                ISchemaApi createdSchemaApi = new SchemaApi(clientOptions);
+                IUserLifecycleApi createdUserLifecycleApi = new UserLifecycleApi(clientOptions);
+                IUserFactorApi createdUserFactorApi = new UserFactorApi(clientOptions);
+                IUserCredApi createdUserCredApi = new UserCredApi(clientOptions);
 
-            return this.client;
+                this.userApi = createdUserApi;
+                this.groupApi = createdGroupApi;
+                this.schemaApi = createdSchemaApi;
+                this.userLifecycleApi = createdUserLifecycleApi;
+                this.userFactorApi = createdUserFactorApi;
+                this.userCredApi = createdUserCredApi;
+                this.oAuthTokenProvider = createdOAuthTokenProvider;
+                this.httpMessageHandler = createdHttpMessageHandler;
+            }
+            catch
+            {
+                try
+                {
+                    createdOAuthTokenProvider?.Dispose();
+                }
+                finally
+                {
+                    createdHttpMessageHandler.Dispose();
+                }
+
+                throw;
+            }
         }
 
-        private HttpClient CreateDebugHttpClient(ILogger nlogger, OktaClientConfiguration oktaConfig)
+        private IClientAssertionProvider CreateAssertionProvider()
         {
-            HttpClientHandler handler = new HttpClientHandler
+            if (this.connectivityOptions.AuthenticationMethod == OktaAuthenticationMethods.OAuthPrivateJsonWebKey)
             {
-                AllowAutoRedirect = false,
-                ServerCertificateCustomValidationCallback = (httpRequestMessage, x509Certificate2, x509Chain, sslPolicyErrors) => true,
-            };
-
-            if (oktaConfig.Proxy != null)
-            {
-                handler.Proxy = new DefaultProxy(oktaConfig.Proxy, nlogger);
+                this.logger.LogInformation("Using OAuth private_key_jwt authentication with a private JWK file");
+                return new JsonWebKeyFileClientAssertionProvider(this.connectivityOptions.PrivateJsonWebKeyFile);
             }
 
-            HttpClient httpClient = new HttpClient(handler, true)
+            this.logger.LogInformation("Using OAuth private_key_jwt authentication with an X.509 certificate from CurrentUser\\My or LocalMachine\\My");
+            ICertificateProvider certificateProvider = new WindowsCertificateProvider();
+            return new X509CertificateClientAssertionProvider(certificateProvider, this.connectivityOptions.CertificateThumbprint);
+        }
+
+        private static int GetConnectionTimeoutMilliseconds(int? timeoutSeconds)
+        {
+            int seconds = timeoutSeconds ?? 120;
+
+            if (seconds <= 0)
             {
-                Timeout = TimeSpan.FromSeconds(oktaConfig.ConnectionTimeout ?? OktaClientConfiguration.DefaultConnectionTimeout),
-            };
+                throw new InvalidOperationException("The HTTP client timeout must be greater than zero seconds.");
+            }
 
-            this.logger.LogTrace($"Using timeout of {httpClient.Timeout} second(s) from configuration");
+            try
+            {
+                return checked(seconds * 1000);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidOperationException("The HTTP client timeout is too large.", ex);
+            }
+        }
 
-            //// Workaround for https://github.com/dotnet/corefx/issues/11224
-            //httpClient.DefaultRequestHeaders.Add("Connection", "close");
-            return httpClient;
+        private static Uri CreateTokenEndpoint(string tenantUrl)
+        {
+            if (!Uri.TryCreate(tenantUrl, UriKind.Absolute, out Uri tenantUri))
+            {
+                throw new InvalidOperationException("The configured tenant URL is not a valid absolute URI.");
+            }
+
+            if (!string.Equals(tenantUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The configured tenant URL must use HTTPS.");
+            }
+
+            if (!string.IsNullOrEmpty(tenantUri.Query) || !string.IsNullOrEmpty(tenantUri.Fragment) || tenantUri.AbsolutePath != "/")
+            {
+                throw new InvalidOperationException("The tenant URL must be the Okta organization root URL and must not contain a path, query string, or fragment.");
+            }
+
+            UriBuilder tokenEndpoint = new UriBuilder(tenantUri.Scheme, tenantUri.Host, tenantUri.IsDefaultPort ? -1 : tenantUri.Port, "/oauth2/v1/token");
+            return tokenEndpoint.Uri;
+        }
+
+        private static void ValidatePublicSignerDescriptor(JsonWebKeyConfiguration descriptor)
+        {
+            if (descriptor == null)
+            {
+                throw new InvalidOperationException("The client assertion provider did not supply a public JWK descriptor.");
+            }
+
+            if (string.IsNullOrWhiteSpace(descriptor.Kid))
+            {
+                throw new InvalidOperationException("The public JWK descriptor must contain a key ID.");
+            }
+
+            if (string.Equals(descriptor.Kty, "RSA", StringComparison.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(descriptor.N) || string.IsNullOrWhiteSpace(descriptor.E))
+                {
+                    throw new InvalidOperationException("The RSA public JWK descriptor must contain modulus and exponent values.");
+                }
+            }
+            else if (string.Equals(descriptor.Kty, "EC", StringComparison.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(descriptor.Crv) || string.IsNullOrWhiteSpace(descriptor.X) || string.IsNullOrWhiteSpace(descriptor.Y))
+                {
+                    throw new InvalidOperationException("The EC public JWK descriptor must contain curve and coordinate values.");
+                }
+            }
+            else
+            {
+                throw new InvalidOperationException($"The public JWK descriptor contains unsupported key type '{descriptor.Kty ?? "(missing)"}'.");
+            }
+
+            if (!string.IsNullOrEmpty(descriptor.D) ||
+                !string.IsNullOrEmpty(descriptor.P) ||
+                !string.IsNullOrEmpty(descriptor.Q) ||
+                !string.IsNullOrEmpty(descriptor.Dp) ||
+                !string.IsNullOrEmpty(descriptor.Dq) ||
+                !string.IsNullOrEmpty(descriptor.Qi))
+            {
+                throw new InvalidOperationException("The SDK configuration descriptor must not contain private JWK material.");
+            }
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (this.disposed)
+            {
+                throw new ObjectDisposedException(nameof(OktaClientProvider));
+            }
         }
     }
 }

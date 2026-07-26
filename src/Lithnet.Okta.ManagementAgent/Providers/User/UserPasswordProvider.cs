@@ -5,18 +5,21 @@ using System.Threading;
 using System.Threading.Tasks;
 using Lithnet.Ecma2Framework;
 using Microsoft.MetadirectoryServices;
-using Okta.Sdk;
+using Okta.Sdk.Api;
+using Okta.Sdk.Model;
 
 namespace Lithnet.Okta.ManagementAgent
 {
     internal class UserPasswordProvider : IObjectPasswordProvider
     {
-        private readonly IOktaClient client;
+        private readonly IUserApi userApi;
+        private readonly IUserCredApi userCredApi;
         private PasswordContext context;
 
         public UserPasswordProvider(OktaClientProvider clientProvider)
         {
-            this.client = clientProvider.GetClient();
+            this.userApi = clientProvider.GetUserApi();
+            this.userCredApi = clientProvider.GetUserCredApi();
         }
 
         public Task InitializeAsync(PasswordContext context)
@@ -32,7 +35,7 @@ namespace Lithnet.Okta.ManagementAgent
 
         public async Task SetPasswordAsync(CSEntry csentry, SecureString newPassword, PasswordOptions options)
         {
-            User u = new User
+            UpdateUserRequest request = new UpdateUserRequest
             {
                 Credentials = new UserCredentials()
                 {
@@ -44,17 +47,17 @@ namespace Lithnet.Okta.ManagementAgent
             };
 
             string dn = csentry.DN == null ? null : csentry.DN.ToString();
-            await this.client.Users.UpdateUserAsync(u, dn, CancellationToken.None);
+            await this.userApi.UpdateUserAsync(dn, request, cancellationToken: CancellationToken.None);
         }
 
         public async Task ChangePasswordAsync(CSEntry csentry, SecureString oldPassword, SecureString newPassword)
         {
             string dn = csentry.DN == null ? null : csentry.DN.ToString();
-            await this.client.Users.ChangePasswordAsync(dn,
-                new ChangePasswordOptions()
+            await this.userCredApi.ChangePasswordAsync(dn,
+                new ChangePasswordRequest
                 {
-                    NewPassword = ConvertToUnsecureString(newPassword),
-                    CurrentPassword = ConvertToUnsecureString(oldPassword)
+                    NewPassword = new PasswordCredential { Value = ConvertToUnsecureString(newPassword) },
+                    OldPassword = new PasswordCredential { Value = ConvertToUnsecureString(oldPassword) },
                 });
         }
 

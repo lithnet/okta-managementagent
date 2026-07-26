@@ -9,17 +9,10 @@
 #     shim, and the worker host exe) before packaging, so the MSI embeds signed payloads.
 #   * build-advanced-installer-package.yaml (sign: true) signs the MSI itself during the build.
 #
-# This product publishes ONLY to GitHub releases (release-tools has no GitHub-publish template),
-# so the signed MSI is published with the native GitHubRelease@1 task.
+# This product publishes only to GitHub releases. Two deployment stages are bound to the
+# approval-protected Github environment. The first publishes the signed MSI as a pre-release;
+# the second promotes that same release to a full release without rebuilding it.
 #
-# PREREQUISITES for a green CI run (dev-only assumptions that must be resolved for CI):
-#   * The Lithnet.Ecma2Framework package must resolve from a CI-accessible feed at a fixed
-#     version - the dev setup floats 3.0.0-dev.* from a side-by-side local feed (src/nuget.config
-#     Ecma2FrameworkLocal), which does not exist on the build agent. Pin a published 3.0.x and
-#     point the package source at LithnetPrivatePackages.
-#   * Microsoft.MetadirectoryServicesEx.dll must be available to the publish (the consumer's
-#     <Reference> HintPath is a side-by-side path to the ecma2-framework repo on a dev box).
-
 name: $(build.version.major).$(build.version.minor).$(build.version.revision)$(build.version.suffix)
 
 trigger: none
@@ -60,10 +53,126 @@ variables:
   # the self-contained R2R net10 worker (flat) plus the net48 shim + Packaged-MA manifest in ecma2\.
   - name: workerPublishPath
     value: '$(Build.SourcesDirectory)/src/Lithnet.Okta.ManagementAgent/bin/Publish'
+  # The UnitTest1 Windows VMs are deallocated while idle. The shared release-tools
+  # templates start and stop VMs tagged for this environment in the test-host resource group.
+  - name: testEnvironment
+    value: UnitTest1
+  - name: testResourceGroup
+    value: rg-ams-testhosts
+  - name: testAzureSubscription
+    value: DevEnvironment
 
 stages:
+- stage: start_test_vms
+  displayName: Start UnitTest1 VMs
+  jobs:
+  - template: templates/azure-vm-start.yaml@release_tools
+    parameters:
+      jobName: start_test_vms
+      deployEnvironment: $(testEnvironment)
+      distroType: win
+      resourceGroup: $(testResourceGroup)
+      azureSubscription: $(testAzureSubscription)
+      agentMode: pool
+      targetPoolName: $(testEnvironment)
+
+- stage: test
+  displayName: Run tests on UnitTest1
+  dependsOn: start_test_vms
+  variables:
+  - group: Okta MA live test credentials
+  jobs:
+  - job: test_job
+    displayName: Run Okta MA test suites
+    pool: UnitTest1
+    timeoutInMinutes: 120
+    steps:
+    - checkout: self
+
+    - task: UseDotNet@2
+      displayName: Install .NET 10 SDK
+      inputs:
+        packageType: sdk
+        version: '10.0.x'
+
+    - task: NuGetAuthenticate@1
+
+    - task: DotNetCoreCLI@2
+      displayName: Run unit tests
+      inputs:
+        command: test
+        projects: src/Lithnet.Okta.ManagementAgent.Tests/Lithnet.Okta.ManagementAgent.Tests.csproj
+        arguments: '--configuration $(buildConfiguration) --filter "TestCategory!=LiveIntegration"'
+        publishTestResults: true
+        testRunTitle: Okta MA unit tests
+
+    - task: PowerShell@2
+      displayName: Prepare live integration credentials
+      inputs:
+        targetType: filePath
+        filePath: '$(Build.SourcesDirectory)/build/Prepare-LiveIntegrationCredentials.ps1'
+        pwsh: true
+      env:
+        OKTA_TEST_ORG_URL: $(OKTA_TEST_ORG_URL)
+        OKTA_TEST_API_TOKEN: $(OKTA_TEST_API_TOKEN)
+        OKTA_TEST_OAUTH_CLIENT_ID: $(OKTA_TEST_OAUTH_CLIENT_ID)
+        OKTA_TEST_PRIVATE_JWK_RSA: $(OKTA_TEST_PRIVATE_JWK_RSA)
+        OKTA_TEST_PRIVATE_JWK_P256: $(OKTA_TEST_PRIVATE_JWK_P256)
+        OKTA_TEST_PRIVATE_JWK_P384: $(OKTA_TEST_PRIVATE_JWK_P384)
+        OKTA_TEST_PRIVATE_JWK_P521: $(OKTA_TEST_PRIVATE_JWK_P521)
+        OKTA_TEST_X509_RSA_PFX: $(OKTA_TEST_X509_RSA_PFX)
+        OKTA_TEST_X509_P256_PFX: $(OKTA_TEST_X509_P256_PFX)
+        OKTA_TEST_X509_P384_PFX: $(OKTA_TEST_X509_P384_PFX)
+        OKTA_TEST_X509_P521_PFX: $(OKTA_TEST_X509_P521_PFX)
+        OKTA_TEST_X509_PFX_PASSWORD: $(OKTA_TEST_X509_PFX_PASSWORD)
+
+    - task: DotNetCoreCLI@2
+      displayName: Run live integration tests
+      inputs:
+        command: test
+        projects: src/Lithnet.Okta.ManagementAgent.Tests/Lithnet.Okta.ManagementAgent.Tests.csproj
+        arguments: '--configuration $(buildConfiguration) --no-restore --no-build --filter "TestCategory=LiveIntegration"'
+        publishTestResults: true
+        testRunTitle: Okta MA live integration tests
+      env:
+        OKTA_TEST_ORG_URL: $(OKTA_TEST_ORG_URL)
+        OKTA_TEST_API_TOKEN: $(OKTA_TEST_API_TOKEN)
+        OKTA_TEST_OAUTH_CLIENT_ID: $(OKTA_TEST_OAUTH_CLIENT_ID)
+        OKTA_TEST_PRIVATE_JWK_FILE: $(OKTA_TEST_PRIVATE_JWK_FILE)
+        OKTA_TEST_PRIVATE_JWK_FILES: $(OKTA_TEST_PRIVATE_JWK_FILES)
+        OKTA_TEST_LIFECYCLE_CERT_THUMBPRINT: $(OKTA_TEST_LIFECYCLE_CERT_THUMBPRINT)
+        OKTA_TEST_CERT_THUMBPRINTS: $(OKTA_TEST_CERT_THUMBPRINTS)
+
+    - task: PowerShell@2
+      displayName: Remove live integration credentials
+      condition: always()
+      inputs:
+        targetType: filePath
+        filePath: '$(Build.SourcesDirectory)/build/Remove-LiveIntegrationCredentials.ps1'
+        pwsh: true
+      env:
+        OKTA_TEST_ORG_URL: $(OKTA_TEST_ORG_URL)
+        OKTA_TEST_API_TOKEN: $(OKTA_TEST_API_TOKEN)
+        OKTA_TEST_OAUTH_CLIENT_ID: $(OKTA_TEST_OAUTH_CLIENT_ID)
+
+- stage: stop_test_vms
+  displayName: Stop UnitTest1 VMs
+  dependsOn: test
+  condition: always()
+  jobs:
+  - template: templates/azure-vm-stop.yaml@release_tools
+    parameters:
+      jobName: stop_test_vms
+      deployEnvironment: $(testEnvironment)
+      distroType: win
+      resourceGroup: $(testResourceGroup)
+      azureSubscription: $(testAzureSubscription)
+
 - stage: build
   displayName: Build, sign and package
+  dependsOn:
+  - test
+  - stop_test_vms
   jobs:
   - job: build_job
     displayName: Build, sign, package
@@ -131,13 +240,14 @@ stages:
         targetPath: '$(Build.ArtifactStagingDirectory)'
         artifact: installer
 
-- stage: publish_github
-  displayName: Publish to GitHub
+- stage: publish_github_prerelease
+  displayName: Publish GitHub pre-release
   dependsOn: build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
   jobs:
-  - deployment: publish_github_job
-    displayName: Publish signed MSI to GitHub releases
-    environment: GitHub
+  - deployment: publish_github_prerelease_job
+    displayName: Publish signed MSI as a GitHub pre-release
+    environment: Github
     pool:
       vmImage: windows-2022
     strategy:
@@ -148,10 +258,12 @@ stages:
           - download: current
             artifact: installer
           - task: GitHubRelease@1
+            displayName: Create GitHub pre-release v$(build.version)
             inputs:
               gitHubConnection: github.com_lithnet
               repositoryName: '$(Build.Repository.Name)'
               action: create
+              target: '$(Build.SourceVersion)'
               tagSource: userSpecifiedTag
               tag: v$(build.version)
               title: v$(build.version)
@@ -160,3 +272,78 @@ stages:
               addChangeLog: true
               changeLogCompareToRelease: lastFullRelease
               changeLogType: commitBased
+
+- stage: promote_github_release
+  displayName: Promote GitHub release
+  dependsOn: publish_github_prerelease
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+  jobs:
+  - deployment: promote_github_release_job
+    displayName: Promote pre-release to full release
+    environment: Github
+    pool:
+      vmImage: windows-2022
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: none
+          - download: none
+          - task: PowerShell@2
+            displayName: Verify GitHub pre-release v$(build.version)
+            inputs:
+              targetType: inline
+              pwsh: true
+              script: |
+                $releaseUri = "https://api.github.com/repos/$(Build.Repository.Name)/releases/tags/v$(build.version)"
+                $headers = @{
+                  Accept = "application/vnd.github+json"
+                  "User-Agent" = "Lithnet-Release-Pipeline"
+                  "X-GitHub-Api-Version" = "2022-11-28"
+                }
+
+                try
+                {
+                  $release = Invoke-RestMethod -Uri $releaseUri -Headers $headers -Method Get
+                }
+                catch
+                {
+                  throw "GitHub pre-release v$(build.version) could not be retrieved. Promotion has stopped. $($_.Exception.Message)"
+                }
+
+                if ($release.draft)
+                {
+                  throw "GitHub release v$(build.version) is a draft. Promotion has stopped."
+                }
+
+                if (-not $release.prerelease)
+                {
+                  throw "GitHub release v$(build.version) is not a pre-release. Promotion has stopped."
+                }
+
+                if (-not [string]::Equals([string]$release.target_commitish, "$(Build.SourceVersion)", [System.StringComparison]::OrdinalIgnoreCase))
+                {
+                  throw "GitHub pre-release v$(build.version) targets commit '$($release.target_commitish)', not '$(Build.SourceVersion)'. Promotion has stopped."
+                }
+
+                $msiAssets = @($release.assets | Where-Object { $_.name -like "*.msi" })
+                if ($msiAssets.Count -eq 0)
+                {
+                  throw "GitHub pre-release v$(build.version) does not contain an MSI asset. Promotion has stopped."
+                }
+
+                Write-Host "Verified GitHub pre-release v$(build.version) at commit $(Build.SourceVersion) with $($msiAssets.Count) MSI asset(s)."
+          - task: GitHubRelease@1
+            displayName: Promote GitHub release v$(build.version)
+            inputs:
+              gitHubConnection: github.com_lithnet
+              repositoryName: '$(Build.Repository.Name)'
+              action: edit
+              target: '$(Build.SourceVersion)'
+              tag: v$(build.version)
+              isDraft: false
+              isPreRelease: false
+              makeLatest: true
+              addChangeLog: false
+              assets: ''
+              assetUploadMode: replace

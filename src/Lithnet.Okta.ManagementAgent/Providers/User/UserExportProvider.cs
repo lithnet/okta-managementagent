@@ -8,20 +8,23 @@ using Lithnet.Ecma2Framework;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.MetadirectoryServices;
-using Okta.Sdk;
+using Okta.Sdk.Api;
+using Okta.Sdk.Model;
 
 namespace Lithnet.Okta.ManagementAgent
 {
     internal class UserExportProvider : IObjectExportProvider
     {
         private ExportContext context;
-        private readonly IOktaClient client;
+        private readonly IUserApi userApi;
+        private readonly IUserLifecycleApi userLifecycleApi;
         private readonly GlobalOptions globalOptions;
         private readonly ILogger<UserExportProvider> logger;
 
         public UserExportProvider(OktaClientProvider clientProvider, IOptions<GlobalOptions> globalOptions, ILogger<UserExportProvider> logger)
         {
-            this.client = clientProvider.GetClient();
+            this.userApi = clientProvider.GetUserApi();
+            this.userLifecycleApi = clientProvider.GetUserLifecycleApi();
             this.globalOptions = globalOptions.Value;
             this.logger = logger;
         }
@@ -60,16 +63,16 @@ namespace Lithnet.Okta.ManagementAgent
 
         private async Task<CSEntryChangeResult> PutCSEntryChangeDeleteAsync(CSEntryChange csentry, CancellationToken token)
         {
-            var user = await this.client.Users.GetUserAsync(csentry.DN, token);
+            User user = await this.userApi.GetUserAsync(csentry.DN, cancellationToken: token);
 
-            if (user.Status != UserStatus.Deprovisioned)
+            if (user.Status != UserStatus.DEPROVISIONED)
             {
-                await this.client.Users.DeactivateUserAsync(csentry.DN, cancellationToken: token);
+                await this.userLifecycleApi.DeactivateUserAsync(csentry.DN, cancellationToken: token);
             }
 
             if (this.globalOptions.UserDeprovisioningAction == "Delete")
             {
-                await this.client.Users.DeactivateOrDeleteUserAsync(csentry.DN, token);
+                await this.userApi.DeleteUserAsync(csentry.DN, cancellationToken: token);
             }
 
             return CSEntryChangeResult.Create(csentry.Identifier, null, MAExportError.Success);
@@ -77,8 +80,10 @@ namespace Lithnet.Okta.ManagementAgent
 
         private async Task<CSEntryChangeResult> PutCSEntryChangeAddAsync(CSEntryChange csentry, CancellationToken token)
         {
-            AuthenticationProvider provider = new AuthenticationProvider();
-            provider.Type = AuthenticationProviderType.Okta;
+            AuthenticationProviderWritable provider = new AuthenticationProviderWritable
+            {
+                Type = AuthenticationProviderTypeWritable.OKTA,
+            };
 
             UserProfile profile = new UserProfile();
             bool suspend = false;
@@ -88,7 +93,7 @@ namespace Lithnet.Okta.ManagementAgent
             {
                 if (change.Name == "provider.type")
                 {
-                    provider.Type = new AuthenticationProviderType(change.GetValueAdd<string>());
+                    provider.Type = new AuthenticationProviderTypeWritable(change.GetValueAdd<string>());
                     this.logger.LogInformation($"Set {change.Name} to {provider.Type ?? "<null>"}");
                 }
                 else if (change.Name == "provider.name")
@@ -108,50 +113,45 @@ namespace Lithnet.Okta.ManagementAgent
                 {
                     if (change.IsMultiValued)
                     {
-                        profile[change.Name] = change.GetValueAdds<object>();
+                        OktaModelValueAccessor.SetUserProfileValue(profile, change.Name, change.GetValueAdds<object>());
                     }
                     else
                     {
-                        profile[change.Name] = change.GetValueAdd<object>();
-                        this.logger.LogInformation($"Set {change.Name} to {profile[change.Name] ?? "<null>"}");
+                        object value = change.GetValueAdd<object>();
+                        OktaModelValueAccessor.SetUserProfileValue(profile, change.Name, value);
+                        this.logger.LogInformation($"Set {change.Name} to {value ?? "<null>"}");
                     }
                 }
             }
 
-            IUser result;
+            CreateUserRequest request = new CreateUserRequest
+            {
+                Profile = profile,
+                Credentials = new UserCredentialsWritable(),
+            };
 
             if (newPassword != null)
             {
-                CreateUserWithPasswordOptions options = new CreateUserWithPasswordOptions()
+                request.Credentials.Password = new PasswordCredential
                 {
-                    Password = newPassword,
-                    Activate = false,
-                    Profile = profile
+                    Value = newPassword,
                 };
-
-                result = await this.client.Users.CreateUserAsync(options, token);
             }
             else
             {
-                CreateUserWithProviderOptions options = new CreateUserWithProviderOptions()
-                {
-                    Profile = profile,
-                    ProviderName = provider.Name,
-                    ProviderType = provider.Type,
-                    Activate = false
-                };
-
-                result = await this.client.Users.CreateUserAsync(options, token);
+                request.Credentials.Provider = provider;
             }
+
+            User result = await this.userApi.CreateUserAsync(request, activate: false, provider: newPassword == null, cancellationToken: token);
 
             if (this.globalOptions.ActivateNewUsers)
             {
-                await this.client.Users.ActivateUserAsync(result.Id, this.globalOptions.SendActivationEmailToNewUsers, token);
+                await this.userLifecycleApi.ActivateUserAsync(result.Id, this.globalOptions.SendActivationEmailToNewUsers, token);
             }
 
             if (suspend)
             {
-                await result.SuspendAsync(token);
+                await this.userLifecycleApi.SuspendUserAsync(result.Id, token);
             }
 
             List<AttributeChange> anchorChanges = new List<AttributeChange>();
@@ -162,18 +162,12 @@ namespace Lithnet.Okta.ManagementAgent
 
         private async Task<CSEntryChangeResult> PutCSEntryChangeUpdateAsync(CSEntryChange csentry, CancellationToken token)
         {
-            IUser user = null;
-            bool partial = true;
+            User user;
 
-            if (csentry.AttributeChanges.Any(t =>
-                    t.ModificationType == AttributeModificationType.Delete
-                    || t.Name == "suspended"
-                    || t.DataType == AttributeType.Reference // this should only need to include MV attributes, but there's an issue where MIM sends an attribute update with a value delete for a single valued ref that it doesn't know about
-                ))
+            if (UserExportProvider.RequiresFullUserFetch(csentry.AttributeChanges))
             {
                 this.logger.LogTrace($"Getting user {csentry.DN} for FULL update");
-                user = await this.client.Users.GetUserAsync(csentry.DN, token);
-                partial = false;
+                user = await this.userApi.GetUserAsync(csentry.DN, cancellationToken: token);
             }
             else
             {
@@ -196,45 +190,50 @@ namespace Lithnet.Okta.ManagementAgent
                         suspend = change.GetValueAdd<bool>();
                     }
 
-                    if (user.Status == UserStatus.Active && suspend)
+                    if (user.Status == UserStatus.ACTIVE && suspend)
                     {
-                        this.logger.LogInformation($"Suspending user {user.Id}");
-                        await user.SuspendAsync(token);
+                        this.logger.LogInformation($"Suspending user {csentry.DN}");
+                        await this.userLifecycleApi.SuspendUserAsync(csentry.DN, token);
                     }
-                    else if (user.Status == UserStatus.Suspended && !suspend)
+                    else if (user.Status == UserStatus.SUSPENDED && !suspend)
                     {
-                        this.logger.LogInformation($"Unsuspending user {user.Id}");
-                        await user.UnsuspendAsync(token);
+                        this.logger.LogInformation($"Unsuspending user {csentry.DN}");
+                        await this.userLifecycleApi.UnsuspendUserAsync(csentry.DN, token);
                     }
                 }
                 else
                 {
                     if (change.IsMultiValued)
                     {
-                        IList<object> existingItems = user.Profile[change.Name] as IList<object> ?? new List<object>();
+                        object existingValue = OktaModelValueAccessor.GetUserProfileValue(user.Profile, change.Name);
+                        IList<object> existingItems = OktaModelValueAccessor.ToObjectList(existingValue);
                         IList<object> newList = change.ApplyAttributeChanges((IList)existingItems);
-                        user.Profile[change.Name] = newList;
+                        OktaModelValueAccessor.SetUserProfileValue(user.Profile, change.Name, newList);
 
                         this.logger.LogInformation($"{change.ModificationType} {change.Name} -> {newList.Count} items");
                     }
                     else
                     {
-                        user.Profile[change.Name] = change.GetValueAdd<object>();
-                        this.logger.LogInformation($"{change.ModificationType} {change.Name} -> {user.Profile[change.Name] ?? "<null>"}");
+                        object value = change.GetValueAdd<object>();
+                        OktaModelValueAccessor.SetUserProfileValue(user.Profile, change.Name, value);
+                        this.logger.LogInformation($"{change.ModificationType} {change.Name} -> {value ?? "<null>"}");
                     }
                 }
             }
 
-            if (partial)
-            {
-                await this.client.PostAsync<User>($"/api/v1/users/{csentry.DN}", user, token);
-            }
-            else
-            {
-                await this.client.Users.UpdateUserAsync(user, csentry.DN, token);
-            }
+            UpdateUserRequest updateRequest = new UpdateUserRequest { Profile = user.Profile };
+            await this.userApi.UpdateUserAsync(csentry.DN, updateRequest, cancellationToken: token);
 
             return CSEntryChangeResult.Create(csentry.Identifier, null, MAExportError.Success);
+        }
+
+        internal static bool RequiresFullUserFetch(IEnumerable<AttributeChange> changes)
+        {
+            return changes.Any(change =>
+                change.ModificationType == AttributeModificationType.Delete
+                || change.Name == "suspended"
+                || change.IsMultiValued
+                || change.DataType == AttributeType.Reference); // MIM can send a value delete for a single-valued reference that it does not know about.
         }
     }
 }
