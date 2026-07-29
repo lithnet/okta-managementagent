@@ -18,9 +18,9 @@ namespace Lithnet.Okta.ManagementAgent
             // The hidden advanced overrides (connection limit, page sizes, HTTP debug) were read
             // from the host process's app.config <lithnet-okta-ma> section in the net48 in-process v2. On the
             // v3 net10 worker they come from an appsettings.json that ships next to the worker. The file is
-            // optional - when absent, the OktaMAConfigSection defaults apply, matching the v2 unconfigured
-            // behaviour. It is loaded from the worker assembly's own directory so the working directory the
-            // host launches the worker from does not affect resolution.
+            // optional - when absent, the OktaMAConfigSection defaults apply. It is loaded from the worker
+            // assembly's own directory so the working directory the host launches the worker from does not
+            // affect resolution.
             string baseDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
 
             builder

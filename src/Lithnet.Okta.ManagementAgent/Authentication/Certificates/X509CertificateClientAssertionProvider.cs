@@ -10,11 +10,12 @@ namespace Lithnet.Okta.ManagementAgent
     internal class X509CertificateClientAssertionProvider : IClientAssertionProvider
     {
         private readonly X509Certificate2 certificate;
+        private readonly bool enforceCertificateValidityPeriod;
         private readonly string keyId;
         private readonly string signingAlgorithm;
         private readonly JsonWebKeyConfiguration publicJsonWebKeyConfiguration;
 
-        public X509CertificateClientAssertionProvider(ICertificateProvider certificateProvider, string certificateThumbprint)
+        public X509CertificateClientAssertionProvider(ICertificateProvider certificateProvider, string certificateThumbprint, bool enforceCertificateValidityPeriod = false)
         {
             if (certificateProvider == null)
             {
@@ -28,6 +29,7 @@ namespace Lithnet.Okta.ManagementAgent
                 throw new InvalidOperationException("The certificate provider returned no certificate.");
             }
 
+            this.enforceCertificateValidityPeriod = enforceCertificateValidityPeriod;
             this.keyId = WindowsCertificateProvider.NormalizeThumbprint(this.certificate.Thumbprint);
             this.signingAlgorithm = this.ValidateCertificateForSigning();
             this.publicJsonWebKeyConfiguration = this.CreatePublicJsonWebKeyConfiguration();
@@ -35,7 +37,7 @@ namespace Lithnet.Okta.ManagementAgent
 
         public string CreateClientAssertion(Uri tokenEndpoint, string clientId)
         {
-            this.EnsureCertificateIsCurrentlyValid();
+            this.EnsureCertificateValidityPeriodIsCurrent();
 
             try
             {
@@ -140,7 +142,7 @@ namespace Lithnet.Okta.ManagementAgent
 
         private string ValidateCertificateForSigning()
         {
-            this.EnsureCertificateIsCurrentlyValid();
+            this.EnsureCertificateValidityPeriodIsCurrent();
 
             if (!this.certificate.HasPrivateKey)
             {
@@ -234,8 +236,13 @@ namespace Lithnet.Okta.ManagementAgent
             }
         }
 
-        private void EnsureCertificateIsCurrentlyValid()
+        private void EnsureCertificateValidityPeriodIsCurrent()
         {
+            if (!this.enforceCertificateValidityPeriod)
+            {
+                return;
+            }
+
             DateTime utcNow = DateTime.UtcNow;
             DateTime notBeforeUtc = this.certificate.NotBefore.ToUniversalTime();
             DateTime notAfterUtc = this.certificate.NotAfter.ToUniversalTime();

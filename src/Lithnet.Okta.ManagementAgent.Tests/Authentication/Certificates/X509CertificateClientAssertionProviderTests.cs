@@ -134,6 +134,67 @@ namespace Lithnet.Okta.ManagementAgent.Tests
         }
 
         [TestMethod]
+        public void DefaultPolicyAllowsExpiredCertificate()
+        {
+            using (X509Certificate2 certificate = CreateRsaCertificate(2048, DateTimeOffset.UtcNow.AddHours(-2), DateTimeOffset.UtcNow.AddHours(-1)))
+            {
+                X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint);
+
+                string assertion = provider.CreateClientAssertion(new Uri("https://example.okta.com/oauth2/v1/token"), "client-id");
+
+                Assert.IsFalse(string.IsNullOrWhiteSpace(assertion));
+            }
+        }
+
+        [TestMethod]
+        public void DefaultPolicyAllowsNotYetValidCertificate()
+        {
+            using (X509Certificate2 certificate = CreateRsaCertificate(2048, DateTimeOffset.UtcNow.AddHours(1), DateTimeOffset.UtcNow.AddHours(2)))
+            {
+                X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint);
+
+                string assertion = provider.CreateClientAssertion(new Uri("https://example.okta.com/oauth2/v1/token"), "client-id");
+
+                Assert.IsFalse(string.IsNullOrWhiteSpace(assertion));
+            }
+        }
+
+        [TestMethod]
+        public void EnforcedPolicyAllowsCurrentlyValidCertificate()
+        {
+            using (X509Certificate2 certificate = CreateRsaCertificate(2048))
+            {
+                X509CertificateClientAssertionProvider provider = new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint, true);
+
+                string assertion = provider.CreateClientAssertion(new Uri("https://example.okta.com/oauth2/v1/token"), "client-id");
+
+                Assert.IsFalse(string.IsNullOrWhiteSpace(assertion));
+            }
+        }
+
+        [TestMethod]
+        public void EnforcedPolicyRejectsExpiredCertificate()
+        {
+            using (X509Certificate2 certificate = CreateRsaCertificate(2048, DateTimeOffset.UtcNow.AddHours(-2), DateTimeOffset.UtcNow.AddHours(-1)))
+            {
+                InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint, true));
+
+                StringAssert.Contains(exception.Message, "expired at");
+            }
+        }
+
+        [TestMethod]
+        public void EnforcedPolicyRejectsNotYetValidCertificate()
+        {
+            using (X509Certificate2 certificate = CreateRsaCertificate(2048, DateTimeOffset.UtcNow.AddHours(1), DateTimeOffset.UtcNow.AddHours(2)))
+            {
+                InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => new X509CertificateClientAssertionProvider(new TestCertificateProvider(certificate), certificate.Thumbprint, true));
+
+                StringAssert.Contains(exception.Message, "is not valid until");
+            }
+        }
+
+        [TestMethod]
         public void ReturnsRsaPublicDescriptorWithoutPrivateMaterial()
         {
             using (X509Certificate2 certificate = CreateRsaCertificate(2048))
@@ -178,12 +239,17 @@ namespace Lithnet.Okta.ManagementAgent.Tests
 
         private static X509Certificate2 CreateRsaCertificate(int keySize)
         {
+            return CreateRsaCertificate(keySize, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        }
+
+        private static X509Certificate2 CreateRsaCertificate(int keySize, DateTimeOffset notBefore, DateTimeOffset notAfter)
+        {
             using (RSA rsa = RSA.Create(keySize))
             {
                 CertificateRequest request = new CertificateRequest("CN=Okta OAuth unit test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
                 request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
 
-                using (X509Certificate2 generatedCertificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1)))
+                using (X509Certificate2 generatedCertificate = request.CreateSelfSigned(notBefore, notAfter))
                 {
                     byte[] pfx = generatedCertificate.Export(X509ContentType.Pfx);
                     return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.EphemeralKeySet);

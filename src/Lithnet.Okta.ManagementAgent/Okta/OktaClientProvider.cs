@@ -233,8 +233,17 @@ namespace Lithnet.Okta.ManagementAgent
             }
 
             this.logger.LogInformation("Using OAuth private_key_jwt authentication with an X.509 certificate from CurrentUser\\My or LocalMachine\\My");
+
+            if (this.maConfig.EnforceX509CertificateValidityPeriod)
+            {
+                this.logger.LogInformation("X.509 certificate validity-period enforcement is enabled");
+            }
+
             ICertificateProvider certificateProvider = new WindowsCertificateProvider();
-            return new X509CertificateClientAssertionProvider(certificateProvider, this.connectivityOptions.CertificateThumbprint);
+            return new X509CertificateClientAssertionProvider(
+                certificateProvider,
+                this.connectivityOptions.CertificateThumbprint,
+                enforceCertificateValidityPeriod: this.maConfig.EnforceX509CertificateValidityPeriod);
         }
 
         private static int GetConnectionTimeoutMilliseconds(int? timeoutSeconds)
